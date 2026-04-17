@@ -1,0 +1,573 @@
+package api
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/user/rhcode/internal/approval"
+	"github.com/user/rhcode/internal/audit"
+	"github.com/user/rhcode/internal/core"
+	"github.com/user/rhcode/internal/event"
+	"github.com/user/rhcode/internal/hook"
+	"github.com/user/rhcode/internal/pty"
+	"github.com/user/rhcode/internal/session"
+	"github.com/user/rhcode/internal/web"
+)
+
+// Server is the HTTP + WebSocket API server.
+type Server struct {
+	addr      string
+	sessMgr   *session.Manager
+	broker    *approval.Broker
+	hookMgr   *hook.Handler
+	eventEng  *event.Engine
+	auditLog  *audit.Logger
+	authToken string
+	mux       *http.ServeMux
+	feishu    http.Handler // optional Feishu callback handler
+}
+
+// Config holds server configuration.
+type Config struct {
+	Addr      string
+	SessMgr   *session.Manager
+	Broker    *approval.Broker
+	HookMgr   *hook.Handler
+	EventEng  *event.Engine
+	AuditLog  *audit.Logger
+	AuthToken string
+	Feishu    http.Handler // optional Feishu callback handler
+}
+
+// NewServer creates a new API server.
+func NewServer(cfg Config) *Server {
+	s := &Server{
+		addr:      cfg.Addr,
+		sessMgr:   cfg.SessMgr,
+		broker:    cfg.Broker,
+		hookMgr:   cfg.HookMgr,
+		eventEng:  cfg.EventEng,
+		auditLog:  cfg.AuditLog,
+		authToken: cfg.AuthToken,
+		mux:       http.NewServeMux(),
+		feishu:    cfg.Feishu,
+	}
+	s.registerRoutes()
+	return s
+}
+
+// Start starts the HTTP server.
+func (s *Server) Start() error {
+	log.Printf("API server starting on %s", s.addr)
+	return http.ListenAndServe(s.addr, s.mux)
+}
+
+// registerRoutes sets up all API routes.
+func (s *Server) registerRoutes() {
+	// Session management
+	s.mux.HandleFunc("POST /api/sessions", s.auth(s.handleCreateSession))
+	s.mux.HandleFunc("GET /api/sessions", s.auth(s.handleListSessions))
+	s.mux.HandleFunc("GET /api/sessions/{id}", s.auth(s.handleGetSession))
+	s.mux.HandleFunc("DELETE /api/sessions/{id}", s.auth(s.handleDeleteSession))
+
+	// Session operations
+	s.mux.HandleFunc("POST /api/sessions/{id}/pause", s.auth(s.handlePauseSession))
+	s.mux.HandleFunc("POST /api/sessions/{id}/resume", s.auth(s.handleResumeSession))
+	s.mux.HandleFunc("POST /api/sessions/{id}/input", s.auth(s.handleSendInput))
+	s.mux.HandleFunc("POST /api/sessions/{id}/stop", s.auth(s.handleStopSession))
+	s.mux.HandleFunc("PUT /api/sessions/{id}/mode", s.auth(s.handleSetMode))
+	s.mux.HandleFunc("POST /api/sessions/{id}/review", s.auth(s.handleReview))
+
+	// Approval management
+	s.mux.HandleFunc("GET /api/approvals", s.auth(s.handleListApprovals))
+	s.mux.HandleFunc("POST /api/approvals/{id}/approve", s.auth(s.handleApprove))
+	s.mux.HandleFunc("POST /api/approvals/{id}/reject", s.auth(s.handleReject))
+
+	// Audit log
+	s.mux.HandleFunc("GET /api/audit", s.auth(s.handleListAudit))
+
+	// Schedule management
+	s.mux.HandleFunc("POST /api/schedules", s.auth(s.handleCreateSchedule))
+	s.mux.HandleFunc("GET /api/schedules", s.auth(s.handleListSchedules))
+	s.mux.HandleFunc("GET /api/schedules/{id}", s.auth(s.handleGetSchedule))
+	s.mux.HandleFunc("DELETE /api/schedules/{id}", s.auth(s.handleDeleteSchedule))
+
+	// Hook endpoints (called by agent CLI hooks)
+	s.mux.HandleFunc("POST /api/hooks/pre-tool-use", s.handlePreToolUse)
+	s.mux.HandleFunc("POST /api/hooks/notification", s.handleNotification)
+
+	// WebSocket
+	s.mux.HandleFunc("GET /ws/session/{id}", s.auth(s.handleSessionWS))
+	s.mux.HandleFunc("GET /ws/events", s.auth(s.handleEventsWS))
+
+	// Embedded Web UI (serve at root, must be last so API routes take priority)
+	s.mux.Handle("GET /", web.Handler())
+}
+
+// SetFeishuHandler registers the Feishu callback handler after server creation.
+func (s *Server) SetFeishuHandler(h http.Handler) {
+	s.feishu = h
+	s.mux.Handle("POST /api/hooks/feishu", h)
+}
+
+// auth is middleware that validates Bearer token.
+func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.authToken == "" {
+			next(w, r)
+			return
+		}
+
+		token := r.Header.Get("Authorization")
+		if token == "" {
+			token = r.URL.Query().Get("token")
+		} else {
+			// Strip "Bearer " prefix
+			if len(token) > 7 && token[:7] == "Bearer " {
+				token = token[7:]
+			}
+		}
+
+		if token != s.authToken {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		next(w, r)
+	}
+}
+
+// handleCreateSession handles POST /api/sessions
+func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name      string          `json:"name"`
+		AgentType core.AgentType  `json:"agent_type"`
+		Workspace string          `json:"workspace"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+
+	sess, err := s.sessMgr.CreateSession(req.Name, req.AgentType, req.Workspace)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	s.eventEng.Publish(core.EventSessionCreated, sess.ID, sess)
+	writeJSON(w, http.StatusCreated, sess)
+}
+
+// handleListSessions handles GET /api/sessions
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	sessions := s.sessMgr.ListSessions()
+	writeJSON(w, http.StatusOK, sessions)
+}
+
+// handleGetSession handles GET /api/sessions/{id}
+func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	sess, err := s.sessMgr.GetSession(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+// handleDeleteSession handles DELETE /api/sessions/{id}
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.sessMgr.StopSession(id); err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	s.eventEng.Publish(core.EventSessionStopped, id, nil)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "stopped"})
+}
+
+// handlePauseSession handles POST /api/sessions/{id}/pause
+func (s *Server) handlePauseSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.sessMgr.PauseSession(id); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.eventEng.Publish(core.EventSessionPaused, id, nil)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "paused"})
+}
+
+// handleResumeSession handles POST /api/sessions/{id}/resume
+func (s *Server) handleResumeSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.sessMgr.ResumeSession(id); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.eventEng.Publish(core.EventSessionResumed, id, nil)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "resumed"})
+}
+
+// handleSendInput handles POST /api/sessions/{id}/input
+func (s *Server) handleSendInput(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Input string `json:"input"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	if err := s.sessMgr.SendInput(id, req.Input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "sent"})
+}
+
+// handleSetMode handles PUT /api/sessions/{id}/mode
+func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Mode string `json:"mode"` // "strict", "moderate", "permissive"
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	if err := s.sessMgr.SetApprovalMode(id, req.Mode); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// Update hook handler's per-session mode override
+	s.hookMgr.SetSessionMode(id, req.Mode)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "mode": req.Mode})
+}
+
+// handleReview handles POST /api/sessions/{id}/review
+// Launches a temporary review agent in the same workspace.
+func (s *Server) handleReview(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		AgentType core.AgentType `json:"agent_type"` // optional: override reviewer engine
+	}
+	// Body is optional — defaults to empty (auto-selects the other engine)
+	if r.ContentLength > 0 {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "Invalid request body")
+			return
+		}
+	}
+
+	output, err := s.sessMgr.ReviewCode(id, req.AgentType)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	s.eventEng.Publish(core.EventType("session.review"), id, map[string]string{
+		"reviewer": string(req.AgentType),
+	})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "review": output})
+}
+
+// handleStopSession handles POST /api/sessions/{id}/stop
+func (s *Server) handleStopSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.sessMgr.StopSession(id); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.eventEng.Publish(core.EventSessionStopped, id, nil)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "stopped"})
+}
+
+// handleListApprovals handles GET /api/approvals
+func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
+	pending := s.broker.GetPending()
+	writeJSON(w, http.StatusOK, pending)
+}
+
+// handleApprove handles POST /api/approvals/{id}/approve
+func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	req, err := s.broker.ResolveApproval(id, true, "web")
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	s.eventEng.Publish(core.EventApprovalResolved, req.SessionID, req)
+	writeJSON(w, http.StatusOK, req)
+}
+
+// handleReject handles POST /api/approvals/{id}/reject
+func (s *Server) handleReject(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	req, err := s.broker.ResolveApproval(id, false, "web")
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	s.eventEng.Publish(core.EventApprovalResolved, req.SessionID, req)
+	writeJSON(w, http.StatusOK, req)
+}
+
+// handleListAudit handles GET /api/audit
+// Query params: session_id, action, actor, limit, offset
+func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
+	if s.auditLog == nil {
+		writeJSON(w, http.StatusOK, []*audit.Entry{})
+		return
+	}
+
+	filter := audit.AuditFilter{
+		SessionID: r.URL.Query().Get("session_id"),
+		Action:    audit.Action(r.URL.Query().Get("action")),
+		Actor:     r.URL.Query().Get("actor"),
+		Limit:     parseIntParam(r, "limit", 100),
+		Offset:    parseIntParam(r, "offset", 0),
+	}
+
+	entries, err := s.auditLog.List(filter)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if entries == nil {
+		entries = []*audit.Entry{}
+	}
+	writeJSON(w, http.StatusOK, entries)
+}
+
+// handleCreateSchedule handles POST /api/schedules
+func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name      string          `json:"name"`
+		CronExpr  string          `json:"cron_expr"`
+		AgentType core.AgentType  `json:"agent_type"`
+		Workspace string          `json:"workspace"`
+		Prompt    string          `json:"prompt"`
+		Enabled   bool            `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+
+	if req.Name == "" || req.CronExpr == "" || req.Workspace == "" {
+		writeError(w, http.StatusBadRequest, "name, cron_expr, and workspace are required")
+		return
+	}
+	if req.AgentType != core.AgentClaude && req.AgentType != core.AgentCodex {
+		writeError(w, http.StatusBadRequest, "agent_type must be 'claude' or 'codex'")
+		return
+	}
+
+	sched := &core.Schedule{
+		ID:        core.GenerateID("sch"),
+		Name:      req.Name,
+		CronExpr:  req.CronExpr,
+		AgentType: req.AgentType,
+		Workspace: req.Workspace,
+		Prompt:    req.Prompt,
+		Enabled:   req.Enabled,
+		CreatedAt: time.Now().Unix(),
+	}
+
+	// Compute next run time
+	nextRun := computeNextRunSimple(sched.CronExpr)
+	if nextRun != nil {
+		nr := nextRun.Unix()
+		sched.NextRunAt = &nr
+	}
+
+	if err := s.sessMgr.Store().SaveSchedule(sched); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	s.eventEng.Publish(core.EventType("schedule.created"), sched.ID, sched)
+	writeJSON(w, http.StatusCreated, sched)
+}
+
+// handleListSchedules handles GET /api/schedules
+func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
+	schedules, err := s.sessMgr.Store().ListSchedules()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if schedules == nil {
+		schedules = []*core.Schedule{}
+	}
+	writeJSON(w, http.StatusOK, schedules)
+}
+
+// handleGetSchedule handles GET /api/schedules/{id}
+func (s *Server) handleGetSchedule(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	sched, err := s.sessMgr.Store().GetSchedule(id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if sched == nil {
+		writeError(w, http.StatusNotFound, "Schedule not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, sched)
+}
+
+// handleDeleteSchedule handles DELETE /api/schedules/{id}
+func (s *Server) handleDeleteSchedule(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.sessMgr.Store().DeleteSchedule(id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.eventEng.Publish(core.EventType("schedule.deleted"), id, nil)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+// computeNextRunSimple is a thin wrapper that doesn't import scheduler package directly.
+func computeNextRunSimple(cronExpr string) *time.Time {
+	// Inline simplified next-run computation for the API handler
+	// The scheduler package has the full implementation
+	return nil // Will be computed by the scheduler on its next tick
+}
+
+// handlePreToolUse handles POST /api/hooks/pre-tool-use
+func (s *Server) handlePreToolUse(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.URL.Query().Get("session_id")
+	resp, err := s.hookMgr.HandlePreToolUse(sessionID, r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleNotification handles POST /api/hooks/notification
+func (s *Server) handleNotification(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.URL.Query().Get("session_id")
+	if err := s.hookMgr.HandleNotification(sessionID, r); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// handleSessionWS handles WebSocket connections for terminal I/O
+func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	_, err := s.sessMgr.GetSession(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+
+	upgrader := getSessionUpgrader()
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Printf("WebSocket upgrade failed: %v", err)
+		return
+	}
+	defer conn.Close()
+
+	ag, err := s.sessMgr.GetAgent(id)
+	if err != nil {
+		return
+	}
+
+	// Subscribe to PTY output via the agent's dispatcher.
+	// The dispatcher fans out PTY output to all subscribers.
+	subID := fmt.Sprintf("ws-sess-%d", time.Now().UnixNano())
+	sub := &pty.Subscriber{ID: subID, Conn: conn}
+	ag.SubscribeOutput(sub)
+	defer ag.UnsubscribeOutput(subID)
+
+	// Read input from WebSocket → PTY stdin
+	for {
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			break
+		}
+
+		var input struct {
+			Type string `json:"type"`
+			Data string `json:"data"`
+			Rows uint16 `json:"rows"`
+			Cols uint16 `json:"cols"`
+		}
+		if json.Unmarshal(msg, &input) == nil {
+			switch input.Type {
+			case "input":
+				ag.SendInput(input.Data)
+			case "resize":
+				ag.Resize(input.Rows, input.Cols)
+			}
+		}
+	}
+}
+
+// handleEventsWS handles WebSocket connections for event streaming
+func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
+	upgrader := getEventUpgrader()
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Printf("WebSocket upgrade failed: %v", err)
+		return
+	}
+	defer conn.Close()
+
+	subID := fmt.Sprintf("ws-evt-%d", time.Now().UnixNano())
+	afterID := r.URL.Query().Get("after")
+
+	sub := s.eventEng.Subscribe(subID, nil)
+	defer s.eventEng.Unsubscribe(subID)
+
+	// Replay missed events if reconnecting
+	if afterID != "" {
+		s.eventEng.ReplayFrom(sub, afterID)
+	}
+
+	for evt := range sub.Ch {
+		data, err := json.Marshal(evt)
+		if err != nil {
+			continue
+		}
+		if err := conn.WriteMessage(1, data); err != nil {
+			break
+		}
+	}
+}
+
+// writeJSON writes a JSON response.
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(data)
+}
+
+// writeError writes an error response.
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]string{"error": message})
+}
+
+// parseIntParam parses an integer query parameter.
+func parseIntParam(r *http.Request, name string, defaultVal int) int {
+	val := r.URL.Query().Get(name)
+	if val == "" {
+		return defaultVal
+	}
+	n, err := strconv.Atoi(val)
+	if err != nil {
+		return defaultVal
+	}
+	return n
+}

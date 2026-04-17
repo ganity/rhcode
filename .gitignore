@@ -1,0 +1,40 @@
+# Binaries
+rhcode
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Go build cache
+/cmd/rhcode/rhcode
+
+# Database
+*.db
+*.db-shm
+*.db-wal
+
+# Config (may contain secrets)
+config.toml
+
+# Web frontend
+web/node_modules/
+web/.next/
+web/out/
+web/dist/
+
+# Embedded web assets (built from web/)
+internal/web/dist/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Spec artifacts
+.comate/

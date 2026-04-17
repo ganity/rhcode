@@ -1,0 +1,43 @@
+# rhcode configuration
+
+[server]
+port = 8080                    # HTTP listen port
+auth_token = ""                # Bearer token for API/WebSocket auth (empty = no auth)
+
+[session]
+default_workspace = "~/projects"  # Default directory for new sessions
+idle_timeout_mins = 30         # Auto-pause after N minutes of inactivity
+zombie_timeout_mins = 15       # Agent stuck detection timeout (minutes)
+
+[approval]
+timeout_secs = 300             # Auto-reject approval after N seconds
+mode = "moderate"              # Default approval mode: strict / moderate / permissive
+
+[telegram]
+token = ""                     # Bot token from @BotFather
+allowed_ids = []               # Allowed Telegram user IDs (empty = allow all)
+
+[feishu]
+webhook_url = ""               # Feishu custom bot webhook URL
+secret = ""                    # Feishu webhook signature secret
+
+[claude_code]
+default_model = ""             # Default model for Claude Code (empty = claude default)
+
+[codex]
+default_model = ""             # Default model for Codex (empty = codex default)
+full_auto = false              # false = --yolo (unrestricted), true = --full-auto (sandboxed)
+
+[store]
+db_path = "rhcode.db"          # SQLite database path
+type = ""                      # Event store type: "" / "sqlite" (default) or "redis"
+redis_url = ""                 # Redis address (e.g. "localhost:6379"), only when type="redis"
+
+[scheduler]
+enabled = false                # Enable the session scheduler
+tick_interval_secs = 60        # Scheduler tick interval in seconds
+
+[hooks]
+pre_tool_use = ""              # Path to custom PreToolUse hook script
+post_tool_use = ""             # Path to custom PostToolUse hook script
+notification = ""              # Path to custom Notification hook script
