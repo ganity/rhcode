@@ -34,4 +34,39 @@ type Store interface {
 	ListSchedules() ([]*core.Schedule, error)
 	DeleteSchedule(id string) error
 	UpdateScheduleLastRun(id string, lastRun, nextRun int64) error
+
+	// Project CRUD
+	SaveProject(p *core.Project) error
+	GetProject(id string) (*core.Project, error)
+	ListProjects() ([]*core.Project, error)
+	DeleteProject(id string) error
+
+	// Workspace CRUD
+	SaveWorkspace(w *core.Workspace) error
+	GetWorkspace(id string) (*core.Workspace, error)
+	ListWorkspaces(projectID string) ([]*core.Workspace, error)
+	DeleteWorkspace(id string) error
+
+	// Runtime node CRUD
+	SaveRuntimeNode(n *core.RuntimeNode) error
+	GetRuntimeNode(id string) (*core.RuntimeNode, error)
+	ListRuntimeNodes() ([]*core.RuntimeNode, error)
+	DeleteRuntimeNode(id string) error
+
+	// Skill CRUD
+	SaveSkill(s *core.Skill) error
+	GetSkill(id string) (*core.Skill, error)
+	ListSkills() ([]*core.Skill, error)
+	DeleteSkill(id string) error
+
+	// Task CRUD
+	SaveTask(t *core.Task) error
+	GetTask(id string) (*core.Task, error)
+	ListTasks(projectID string) ([]*core.Task, error)
+	DeleteTask(id string) error
+
+	// Session binding CRUD
+	SetSessionBinding(platform string, userID string, sessionID string) error
+	GetSessionBinding(platform string, userID string) (string, error)
+	DeleteSessionBinding(platform string, userID string) error
 }

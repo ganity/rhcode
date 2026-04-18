@@ -18,6 +18,8 @@
 - [事件存储](#事件存储)
 - [Web UI](#web-ui)
 - [架构](#架构)
+- [v2 架构方案](docs/architecture-v2.md)
+- [v2 实施计划](docs/architecture-v2-plan.md)
 - [安全注意事项](#安全注意事项)
 
 ---
@@ -38,6 +40,7 @@
 | Web 终端 | 内嵌 xterm.js SPA，单二进制部署 |
 | 认证 | Bearer Token 保护 API 和 WebSocket |
 | 事件流 | 实时事件推送，支持 Redis Streams 持久化 |
+| 任务编排 | Project / Workspace / Task / RuntimeNode / Skill 基础模型与 API |
 
 ---
 
@@ -130,8 +133,9 @@ token = ""                     # Bot Token（从 @BotFather 获取）
 allowed_ids = []               # 允许的用户 ID 列表（空 = 允许所有人）
 
 [feishu]
-webhook_url = ""               # 飞书自定义机器人 Webhook URL
-secret = ""                    # 飞书 Webhook 签名密钥
+app_id = ""                    # 飞书应用 App ID
+app_secret = ""                # 飞书应用 App Secret
+enable_card = true             # 是否启用交互式审批卡片
 
 [claude_code]
 default_model = ""             # Claude Code 默认模型（空 = 使用 Claude 自身默认值）
@@ -605,9 +609,11 @@ redis_url = "localhost:6379"
 
 - 会话列表与创建
 - xterm.js 实时终端
+- 结构化 Session Events 视图
 - 审批面板（批准/拒绝）
 - 审批模式切换
 - 代码审查触发
+- Project / Workspace / Skill / Task 工作台
 
 ### 构建
 

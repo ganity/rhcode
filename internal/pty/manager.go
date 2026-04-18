@@ -36,6 +36,7 @@ func (m *Manager) Create(sessionID string, cmdStr string, args []string, dir str
 	} else {
 		cmd.Env = os.Environ()
 	}
+	cmd.Env = upsertEnv(cmd.Env, "TERM", "xterm-256color")
 
 	proc, err := NewProcess(sessionID, cmd)
 	if err != nil {
@@ -53,6 +54,17 @@ func (m *Manager) Create(sessionID string, cmdStr string, args []string, dir str
 	}()
 
 	return proc, nil
+}
+
+func upsertEnv(env []string, key, value string) []string {
+	prefix := key + "="
+	for i, entry := range env {
+		if len(entry) >= len(prefix) && entry[:len(prefix)] == prefix {
+			env[i] = prefix + value
+			return env
+		}
+	}
+	return append(env, prefix+value)
 }
 
 // Get retrieves a PTY process by session ID.

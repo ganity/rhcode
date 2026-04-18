@@ -24,6 +24,61 @@ export interface ApprovalRequest {
   expires_at: number;
 }
 
+export interface Project {
+  id: string;
+  name: string;
+  description?: string;
+  created_at: number;
+}
+
+export interface Workspace {
+  id: string;
+  project_id: string;
+  name: string;
+  path: string;
+  description?: string;
+  created_at: number;
+}
+
+export interface RuntimeNode {
+  id: string;
+  name: string;
+  address?: string;
+  capabilities?: string;
+  status: string;
+  created_at: number;
+}
+
+export interface Skill {
+  id: string;
+  name: string;
+  type: string;
+  description?: string;
+  content: string;
+  created_at: number;
+}
+
+export interface Task {
+  id: string;
+  project_id: string;
+  workspace_id?: string;
+  runtime_id?: string;
+  title: string;
+  description?: string;
+  kind?: string;
+  skill_id?: string;
+  input?: string;
+  status: string;
+  agent_type?: "claude" | "codex";
+  session_id?: string;
+  result?: string;
+  error?: string;
+  created_at: number;
+  updated_at: number;
+  started_at?: number | null;
+  completed_at?: number | null;
+}
+
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080";
 
 // Get auth token from URL query param or localStorage
@@ -301,6 +356,142 @@ export function useEventStream() {
       wsRef.current?.close();
     };
   }, []);
+
+  return events;
+}
+
+function useCrudList<T>(path: string) {
+  const [items, setItems] = useState<T[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const fetchItems = useCallback(async () => {
+    try {
+      const res = await authFetch(`${API_BASE}${path}`);
+      if (res.ok) {
+        const data = await res.json();
+        setItems(data || []);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [path]);
+
+  useEffect(() => {
+    fetchItems();
+  }, [fetchItems]);
+
+  return { items, loading, refresh: fetchItems, setItems };
+}
+
+export function useProjects() {
+  const { items, loading, refresh } = useCrudList<Project>("/api/projects");
+
+  const createProject = useCallback(async (payload: Pick<Project, "name" | "description">) => {
+    const res = await authFetch(`${API_BASE}/api/projects`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error("Failed to create project");
+    const item = await res.json();
+    await refresh();
+    return item as Project;
+  }, [refresh]);
+
+  return { projects: items, loading, refresh, createProject };
+}
+
+export function useWorkspaces(projectId?: string | null) {
+  const path = projectId ? `/api/workspaces?project_id=${encodeURIComponent(projectId)}` : "/api/workspaces";
+  const { items, loading, refresh } = useCrudList<Workspace>(path);
+
+  const createWorkspace = useCallback(async (payload: Pick<Workspace, "project_id" | "name" | "path" | "description">) => {
+    const res = await authFetch(`${API_BASE}/api/workspaces`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error("Failed to create workspace");
+    const item = await res.json();
+    await refresh();
+    return item as Workspace;
+  }, [refresh]);
+
+  return { workspaces: items, loading, refresh, createWorkspace };
+}
+
+export function useSkills() {
+  const { items, loading, refresh } = useCrudList<Skill>("/api/skills");
+
+  const createSkill = useCallback(async (payload: Pick<Skill, "name" | "type" | "description" | "content">) => {
+    const res = await authFetch(`${API_BASE}/api/skills`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error("Failed to create skill");
+    const item = await res.json();
+    await refresh();
+    return item as Skill;
+  }, [refresh]);
+
+  return { skills: items, loading, refresh, createSkill };
+}
+
+export function useTasks(projectId?: string | null) {
+  const path = projectId ? `/api/tasks?project_id=${encodeURIComponent(projectId)}` : "/api/tasks";
+  const { items, loading, refresh } = useCrudList<Task>(path);
+
+  const createTask = useCallback(async (payload: Partial<Task>) => {
+    const res = await authFetch(`${API_BASE}/api/tasks`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error("Failed to create task");
+    const item = await res.json();
+    await refresh();
+    return item as Task;
+  }, [refresh]);
+
+  return { tasks: items, loading, refresh, createTask };
+}
+
+export function useRuntimeNodes() {
+  const { items, loading, refresh } = useCrudList<RuntimeNode>("/api/runtime-nodes");
+
+  const createRuntimeNode = useCallback(async (payload: Partial<RuntimeNode>) => {
+    const res = await authFetch(`${API_BASE}/api/runtime-nodes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error("Failed to create runtime node");
+    const item = await res.json();
+    await refresh();
+    return item as RuntimeNode;
+  }, [refresh]);
+
+  return { runtimeNodes: items, loading, refresh, createRuntimeNode };
+}
+
+export function useSessionStructuredEvents(sessionId: string | null) {
+  const [events, setEvents] = useState<any[]>([]);
+
+  useEffect(() => {
+    if (!sessionId) {
+      setEvents([]);
+      return;
+    }
+    const ws = new WebSocket(wsUrlWithAuth(`/ws/session-events/${sessionId}`));
+    ws.onmessage = (e) => {
+      try {
+        const evt = JSON.parse(e.data);
+        setEvents((prev) => [...prev.slice(-99), evt]);
+      } catch {}
+    };
+    return () => ws.close();
+  }, [sessionId]);
 
   return events;
 }

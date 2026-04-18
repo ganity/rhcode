@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/user/rhcode/internal/approval"
 	"github.com/user/rhcode/internal/audit"
 	"github.com/user/rhcode/internal/core"
@@ -81,6 +82,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/sessions/{id}/stop", s.auth(s.handleStopSession))
 	s.mux.HandleFunc("PUT /api/sessions/{id}/mode", s.auth(s.handleSetMode))
 	s.mux.HandleFunc("POST /api/sessions/{id}/review", s.auth(s.handleReview))
+	s.mux.HandleFunc("GET /api/sessions/{id}/events", s.auth(s.handleSessionEvents))
 
 	// Approval management
 	s.mux.HandleFunc("GET /api/approvals", s.auth(s.handleListApprovals))
@@ -96,12 +98,41 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/schedules/{id}", s.auth(s.handleGetSchedule))
 	s.mux.HandleFunc("DELETE /api/schedules/{id}", s.auth(s.handleDeleteSchedule))
 
+	// Project / workspace / task platform management
+	s.mux.HandleFunc("POST /api/projects", s.auth(s.handleCreateProject))
+	s.mux.HandleFunc("GET /api/projects", s.auth(s.handleListProjects))
+	s.mux.HandleFunc("GET /api/projects/{id}", s.auth(s.handleGetProject))
+	s.mux.HandleFunc("DELETE /api/projects/{id}", s.auth(s.handleDeleteProject))
+
+	s.mux.HandleFunc("POST /api/workspaces", s.auth(s.handleCreateWorkspace))
+	s.mux.HandleFunc("GET /api/workspaces", s.auth(s.handleListWorkspaces))
+	s.mux.HandleFunc("GET /api/workspaces/{id}", s.auth(s.handleGetWorkspace))
+	s.mux.HandleFunc("DELETE /api/workspaces/{id}", s.auth(s.handleDeleteWorkspace))
+
+	s.mux.HandleFunc("POST /api/runtime-nodes", s.auth(s.handleCreateRuntimeNode))
+	s.mux.HandleFunc("GET /api/runtime-nodes", s.auth(s.handleListRuntimeNodes))
+	s.mux.HandleFunc("GET /api/runtime-nodes/{id}", s.auth(s.handleGetRuntimeNode))
+	s.mux.HandleFunc("DELETE /api/runtime-nodes/{id}", s.auth(s.handleDeleteRuntimeNode))
+
+	s.mux.HandleFunc("POST /api/skills", s.auth(s.handleCreateSkill))
+	s.mux.HandleFunc("GET /api/skills", s.auth(s.handleListSkills))
+	s.mux.HandleFunc("GET /api/skills/{id}", s.auth(s.handleGetSkill))
+	s.mux.HandleFunc("DELETE /api/skills/{id}", s.auth(s.handleDeleteSkill))
+
+	s.mux.HandleFunc("POST /api/tasks", s.auth(s.handleCreateTask))
+	s.mux.HandleFunc("GET /api/tasks", s.auth(s.handleListTasks))
+	s.mux.HandleFunc("GET /api/tasks/{id}", s.auth(s.handleGetTask))
+	s.mux.HandleFunc("DELETE /api/tasks/{id}", s.auth(s.handleDeleteTask))
+	s.mux.HandleFunc("POST /api/tasks/{id}/retry", s.auth(s.handleRetryTask))
+	s.mux.HandleFunc("POST /api/tasks/{id}/cancel", s.auth(s.handleCancelTask))
+
 	// Hook endpoints (called by agent CLI hooks)
 	s.mux.HandleFunc("POST /api/hooks/pre-tool-use", s.handlePreToolUse)
 	s.mux.HandleFunc("POST /api/hooks/notification", s.handleNotification)
 
 	// WebSocket
 	s.mux.HandleFunc("GET /ws/session/{id}", s.auth(s.handleSessionWS))
+	s.mux.HandleFunc("GET /ws/session-events/{id}", s.auth(s.handleSessionEventsWS))
 	s.mux.HandleFunc("GET /ws/events", s.auth(s.handleEventsWS))
 
 	// Embedded Web UI (serve at root, must be last so API routes take priority)
@@ -144,9 +175,9 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 // handleCreateSession handles POST /api/sessions
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name      string          `json:"name"`
-		AgentType core.AgentType  `json:"agent_type"`
-		Workspace string          `json:"workspace"`
+		Name      string         `json:"name"`
+		AgentType core.AgentType `json:"agent_type"`
+		Workspace string         `json:"workspace"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid request body")
@@ -347,12 +378,12 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 // handleCreateSchedule handles POST /api/schedules
 func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name      string          `json:"name"`
-		CronExpr  string          `json:"cron_expr"`
-		AgentType core.AgentType  `json:"agent_type"`
-		Workspace string          `json:"workspace"`
-		Prompt    string          `json:"prompt"`
-		Enabled   bool            `json:"enabled"`
+		Name      string         `json:"name"`
+		CronExpr  string         `json:"cron_expr"`
+		AgentType core.AgentType `json:"agent_type"`
+		Workspace string         `json:"workspace"`
+		Prompt    string         `json:"prompt"`
+		Enabled   bool           `json:"enabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid request body")
@@ -462,6 +493,39 @@ func (s *Server) handleNotification(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+// handleSessionEvents exposes structured runtime events over HTTP for a single session.
+func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	sub, unsubscribe, err := s.sessMgr.SubscribeRuntimeEvents(id, 128)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	defer unsubscribe()
+
+	timeout := time.NewTimer(2 * time.Second)
+	defer timeout.Stop()
+
+	var events []any
+	for {
+		select {
+		case evt, ok := <-sub:
+			if !ok {
+				writeJSON(w, http.StatusOK, events)
+				return
+			}
+			events = append(events, evt)
+			if len(events) >= 100 {
+				writeJSON(w, http.StatusOK, events)
+				return
+			}
+		case <-timeout.C:
+			writeJSON(w, http.StatusOK, events)
+			return
+		}
+	}
+}
+
 // handleSessionWS handles WebSocket connections for terminal I/O
 func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -515,6 +579,34 @@ func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleSessionEventsWS streams structured runtime events for a session.
+func (s *Server) handleSessionEventsWS(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	upgrader := getEventUpgrader()
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Printf("WebSocket upgrade failed: %v", err)
+		return
+	}
+	defer conn.Close()
+
+	sub, unsubscribe, err := s.sessMgr.SubscribeRuntimeEvents(id, 128)
+	if err != nil {
+		return
+	}
+	defer unsubscribe()
+
+	for evt := range sub {
+		data, err := json.Marshal(evt)
+		if err != nil {
+			continue
+		}
+		if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
+			break
+		}
+	}
+}
+
 // handleEventsWS handles WebSocket connections for event streaming
 func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 	upgrader := getEventUpgrader()
@@ -557,6 +649,347 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 // writeError writes an error response.
 func writeError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, map[string]string{"error": message})
+}
+
+func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" {
+		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	project := &core.Project{
+		ID:          core.GenerateID("prj"),
+		Name:        req.Name,
+		Description: req.Description,
+		CreatedAt:   time.Now().Unix(),
+	}
+	if err := s.sessMgr.Store().SaveProject(project); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, project)
+}
+
+func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
+	items, err := s.sessMgr.Store().ListProjects()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
+	item, err := s.sessMgr.Store().GetProject(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if item == nil {
+		writeError(w, http.StatusNotFound, "project not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
+}
+
+func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
+	if err := s.sessMgr.Store().DeleteProject(r.PathValue("id")); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ProjectID   string `json:"project_id"`
+		Name        string `json:"name"`
+		Path        string `json:"path"`
+		Description string `json:"description"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ProjectID == "" || req.Name == "" || req.Path == "" {
+		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	item := &core.Workspace{
+		ID:          core.GenerateID("ws"),
+		ProjectID:   req.ProjectID,
+		Name:        req.Name,
+		Path:        req.Path,
+		Description: req.Description,
+		CreatedAt:   time.Now().Unix(),
+	}
+	if err := s.sessMgr.Store().SaveWorkspace(item); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, item)
+}
+
+func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
+	projectID := r.URL.Query().Get("project_id")
+	items, err := s.sessMgr.Store().ListWorkspaces(projectID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+func (s *Server) handleGetWorkspace(w http.ResponseWriter, r *http.Request) {
+	item, err := s.sessMgr.Store().GetWorkspace(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if item == nil {
+		writeError(w, http.StatusNotFound, "workspace not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
+}
+
+func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
+	if err := s.sessMgr.Store().DeleteWorkspace(r.PathValue("id")); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleCreateRuntimeNode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name         string `json:"name"`
+		Address      string `json:"address"`
+		Capabilities string `json:"capabilities"`
+		Status       string `json:"status"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" {
+		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	if req.Status == "" {
+		req.Status = "online"
+	}
+	item := &core.RuntimeNode{
+		ID:           core.GenerateID("rt"),
+		Name:         req.Name,
+		Address:      req.Address,
+		Capabilities: req.Capabilities,
+		Status:       req.Status,
+		CreatedAt:    time.Now().Unix(),
+	}
+	if err := s.sessMgr.Store().SaveRuntimeNode(item); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, item)
+}
+
+func (s *Server) handleListRuntimeNodes(w http.ResponseWriter, r *http.Request) {
+	items, err := s.sessMgr.Store().ListRuntimeNodes()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+func (s *Server) handleGetRuntimeNode(w http.ResponseWriter, r *http.Request) {
+	item, err := s.sessMgr.Store().GetRuntimeNode(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if item == nil {
+		writeError(w, http.StatusNotFound, "runtime node not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
+}
+
+func (s *Server) handleDeleteRuntimeNode(w http.ResponseWriter, r *http.Request) {
+	if err := s.sessMgr.Store().DeleteRuntimeNode(r.PathValue("id")); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleCreateSkill(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Content     string `json:"content"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" || req.Content == "" {
+		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	item := &core.Skill{
+		ID:          core.GenerateID("sk"),
+		Name:        req.Name,
+		Description: req.Description,
+		Content:     req.Content,
+		CreatedAt:   time.Now().Unix(),
+	}
+	if err := s.sessMgr.Store().SaveSkill(item); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, item)
+}
+
+func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {
+	items, err := s.sessMgr.Store().ListSkills()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+func (s *Server) handleGetSkill(w http.ResponseWriter, r *http.Request) {
+	item, err := s.sessMgr.Store().GetSkill(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if item == nil {
+		writeError(w, http.StatusNotFound, "skill not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
+}
+
+func (s *Server) handleDeleteSkill(w http.ResponseWriter, r *http.Request) {
+	if err := s.sessMgr.Store().DeleteSkill(r.PathValue("id")); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ProjectID   string          `json:"project_id"`
+		WorkspaceID string          `json:"workspace_id"`
+		RuntimeID   string          `json:"runtime_id"`
+		Title       string          `json:"title"`
+		Description string          `json:"description"`
+		Status      core.TaskStatus `json:"status"`
+		AgentType   core.AgentType  `json:"agent_type"`
+		SessionID   string          `json:"session_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ProjectID == "" || req.Title == "" {
+		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	if req.Status == "" {
+		req.Status = core.TaskPending
+	}
+	now := time.Now().Unix()
+	item := &core.Task{
+		ID:          core.GenerateID("task"),
+		ProjectID:   req.ProjectID,
+		WorkspaceID: req.WorkspaceID,
+		RuntimeID:   req.RuntimeID,
+		Title:       req.Title,
+		Description: req.Description,
+		Status:      req.Status,
+		AgentType:   req.AgentType,
+		SessionID:   req.SessionID,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := s.sessMgr.Store().SaveTask(item); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, item)
+}
+
+func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
+	projectID := r.URL.Query().Get("project_id")
+	items, err := s.sessMgr.Store().ListTasks(projectID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
+	item, err := s.sessMgr.Store().GetTask(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if item == nil {
+		writeError(w, http.StatusNotFound, "task not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
+}
+
+func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
+	if err := s.sessMgr.Store().DeleteTask(r.PathValue("id")); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleRetryTask(w http.ResponseWriter, r *http.Request) {
+	item, err := s.sessMgr.Store().GetTask(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if item == nil {
+		writeError(w, http.StatusNotFound, "task not found")
+		return
+	}
+	now := time.Now().Unix()
+	item.Status = core.TaskPending
+	item.Error = ""
+	item.Result = ""
+	item.SessionID = ""
+	item.StartedAt = nil
+	item.CompletedAt = nil
+	item.UpdatedAt = now
+	if err := s.sessMgr.Store().SaveTask(item); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
+}
+
+func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
+	item, err := s.sessMgr.Store().GetTask(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if item == nil {
+		writeError(w, http.StatusNotFound, "task not found")
+		return
+	}
+	if item.SessionID != "" {
+		_ = s.sessMgr.StopSession(item.SessionID)
+	}
+	now := time.Now().Unix()
+	item.Status = core.TaskCancelled
+	item.UpdatedAt = now
+	item.CompletedAt = &now
+	if err := s.sessMgr.Store().SaveTask(item); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
 }
 
 // parseIntParam parses an integer query parameter.

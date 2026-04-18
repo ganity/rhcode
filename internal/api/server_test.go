@@ -327,3 +327,84 @@ func TestSendInputNoSession(t *testing.T) {
 		t.Errorf("Expected 400, got %d", w.Code)
 	}
 }
+
+func TestProjectAndTaskCRUD(t *testing.T) {
+	server, store := setupTestServer(t)
+	defer store.Close()
+
+	projectBody, _ := json.Marshal(map[string]string{
+		"name":        "Project A",
+		"description": "test",
+	})
+	req := httptest.NewRequest("POST", "/api/projects", bytes.NewReader(projectBody))
+	w := httptest.NewRecorder()
+	server.handleCreateProject(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("Expected 201, got %d", w.Code)
+	}
+	var project core.Project
+	_ = json.NewDecoder(w.Body).Decode(&project)
+	if project.ID == "" {
+		t.Fatal("expected project id")
+	}
+
+	workspaceBody, _ := json.Marshal(map[string]string{
+		"project_id": project.ID,
+		"name":       "Repo",
+		"path":       "/tmp/repo",
+	})
+	req = httptest.NewRequest("POST", "/api/workspaces", bytes.NewReader(workspaceBody))
+	w = httptest.NewRecorder()
+	server.handleCreateWorkspace(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("Expected 201, got %d", w.Code)
+	}
+	var workspace core.Workspace
+	_ = json.NewDecoder(w.Body).Decode(&workspace)
+
+	taskBody, _ := json.Marshal(map[string]any{
+		"project_id":   project.ID,
+		"workspace_id": workspace.ID,
+		"title":        "Task 1",
+		"kind":         "prompt",
+		"input":        "echo hi",
+		"status":       core.TaskPending,
+		"agent_type":   core.AgentCodex,
+	})
+	req = httptest.NewRequest("POST", "/api/tasks", bytes.NewReader(taskBody))
+	w = httptest.NewRecorder()
+	server.handleCreateTask(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("Expected 201, got %d", w.Code)
+	}
+
+	req = httptest.NewRequest("GET", "/api/tasks", nil)
+	w = httptest.NewRecorder()
+	server.handleListTasks(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d", w.Code)
+	}
+
+	var tasks []*core.Task
+	_ = json.NewDecoder(w.Body).Decode(&tasks)
+	if len(tasks) == 0 {
+		t.Fatal("expected tasks")
+	}
+	taskID := tasks[0].ID
+
+	req = httptest.NewRequest("POST", "/api/tasks/"+taskID+"/retry", nil)
+	req.SetPathValue("id", taskID)
+	w = httptest.NewRecorder()
+	server.handleRetryTask(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200 retry, got %d", w.Code)
+	}
+
+	req = httptest.NewRequest("POST", "/api/tasks/"+taskID+"/cancel", nil)
+	req.SetPathValue("id", taskID)
+	w = httptest.NewRecorder()
+	server.handleCancelTask(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200 cancel, got %d", w.Code)
+	}
+}

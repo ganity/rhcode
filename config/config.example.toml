@@ -18,8 +18,9 @@ token = ""                     # Bot token from @BotFather
 allowed_ids = []               # Allowed Telegram user IDs (empty = allow all)
 
 [feishu]
-webhook_url = ""               # Feishu custom bot webhook URL
-secret = ""                    # Feishu webhook signature secret
+app_id = ""                    # Feishu app ID
+app_secret = ""                # Feishu app secret
+enable_card = true             # Enable interactive approval cards
 
 [claude_code]
 default_model = ""             # Default model for Claude Code (empty = claude default)

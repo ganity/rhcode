@@ -132,10 +132,14 @@ func Setup() {
 	telegramToken := readLine(reader)
 	config["telegram.token"] = telegramToken
 
-	// Feishu webhook
-	fmt.Print("Feishu webhook URL (leave empty to skip): ")
-	feishuWebhook := readLine(reader)
-	config["feishu.webhook_url"] = feishuWebhook
+	// Feishu app credentials
+	fmt.Print("Feishu app ID (leave empty to skip): ")
+	feishuAppID := readLine(reader)
+	config["feishu.app_id"] = feishuAppID
+	if feishuAppID != "" {
+		fmt.Print("Feishu app secret: ")
+		config["feishu.app_secret"] = readLine(reader)
+	}
 
 	// Auth token
 	fmt.Print("API auth token (leave empty for no auth): ")
@@ -194,9 +198,11 @@ func writeConfigFile(config map[string]string) {
 		sb.WriteString("\n")
 	}
 
-	if config["feishu.webhook_url"] != "" {
+	if config["feishu.app_id"] != "" {
 		sb.WriteString("[feishu]\n")
-		sb.WriteString(fmt.Sprintf("webhook_url = \"%s\"\n", config["feishu.webhook_url"]))
+		sb.WriteString(fmt.Sprintf("app_id = \"%s\"\n", config["feishu.app_id"]))
+		sb.WriteString(fmt.Sprintf("app_secret = \"%s\"\n", config["feishu.app_secret"]))
+		sb.WriteString("enable_card = true\n")
 		sb.WriteString("\n")
 	}
 

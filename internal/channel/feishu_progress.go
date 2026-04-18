@@ -1,0 +1,280 @@
+package channel
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	runtimepkg "github.com/user/rhcode/internal/runtime"
+)
+
+type feishuReplyContext struct {
+	chatID    string
+	messageID string
+	openID    string
+}
+
+type feishuReplyMode string
+
+const (
+	feishuReplyModeCard feishuReplyMode = "card"
+	feishuReplyModeText feishuReplyMode = "text"
+)
+
+type feishuProgressState struct {
+	turnID    uint64
+	mode      feishuReplyMode
+	replyCtx  feishuReplyContext
+	messageID string
+	acc       turnAccumulator
+}
+
+func (f *FeishuBot) beginProgressTurn(sessionID string, rc feishuReplyContext) uint64 {
+	f.progressMu.Lock()
+	defer f.progressMu.Unlock()
+	turnID := f.turnSeq[sessionID] + 1
+	f.turnSeq[sessionID] = turnID
+	mode := feishuReplyModeText
+	if f.config.EnableCard && rc.messageID != "" {
+		mode = feishuReplyModeCard
+	}
+	f.progress[sessionID] = &feishuProgressState{
+		turnID:   turnID,
+		mode:     mode,
+		replyCtx: rc,
+	}
+	return turnID
+}
+
+func (f *FeishuBot) getProgressSnapshot(sessionID string) (feishuProgressState, bool) {
+	f.progressMu.Lock()
+	defer f.progressMu.Unlock()
+	state := f.progress[sessionID]
+	if state == nil {
+		return feishuProgressState{}, false
+	}
+	snap := *state
+	snap.acc.items = append([]progressItem(nil), state.acc.items...)
+	return snap, true
+}
+
+func (f *FeishuBot) setProgressMode(sessionID string, turnID uint64, mode feishuReplyMode) {
+	f.progressMu.Lock()
+	defer f.progressMu.Unlock()
+	state := f.progress[sessionID]
+	if state == nil || state.turnID != turnID {
+		return
+	}
+	state.mode = mode
+}
+
+func (f *FeishuBot) setProgressMessageID(sessionID string, turnID uint64, messageID string) {
+	f.progressMu.Lock()
+	defer f.progressMu.Unlock()
+	state := f.progress[sessionID]
+	if state == nil || state.turnID != turnID {
+		return
+	}
+	state.messageID = messageID
+}
+
+func (f *FeishuBot) recordProgressEvent(sessionID string, evt runtimepkg.Event) {
+	f.progressMu.Lock()
+	defer f.progressMu.Unlock()
+	state := f.progress[sessionID]
+	if state == nil {
+		state = &feishuProgressState{}
+		f.progress[sessionID] = state
+	}
+	state.acc.applyEvent(evt, 8)
+}
+
+func (f *FeishuBot) sendOrUpdateProgressCard(ctx context.Context, sessionID string, turnID uint64, done bool) error {
+	state, ok := f.getProgressSnapshot(sessionID)
+	if !ok || state.turnID != turnID || state.mode != feishuReplyModeCard {
+		return nil
+	}
+	rc := state.replyCtx
+	messageID := state.messageID
+	items := state.acc.items
+
+	title := "处理中"
+	template := "blue"
+	footer := ""
+	if done {
+		if state.acc.errorText != "" {
+			title = "执行失败"
+			template = "red"
+			footer = "本过程卡片已停止更新（失败），详细信息见下一条消息。"
+		} else {
+			title = "已完成"
+			template = "green"
+			footer = "本过程卡片已停止更新，完整答复见下一条消息。"
+		}
+	}
+	cardJSON := buildStructuredProgressCardJSON(title, template, items, footer)
+
+	if messageID == "" {
+		if rc.messageID == "" {
+			return fmt.Errorf("feishu progress card requires reply message id")
+		}
+		msgID, err := f.replyCard(ctx, rc, cardJSON)
+		if err != nil {
+			return err
+		}
+		f.setProgressMessageID(sessionID, turnID, msgID)
+		return nil
+	}
+	return f.patchCard(ctx, messageID, cardJSON)
+}
+
+func buildStructuredProgressCardJSON(title, template string, items []progressItem, footer string) string {
+	elements := make([]map[string]any, 0, len(items)*2+3)
+	if len(items) == 0 {
+		elements = append(elements, map[string]any{
+			"tag":     "markdown",
+			"content": "已发送到会话，处理中...",
+		})
+	} else {
+		for i, item := range items {
+			elements = append(elements, renderProgressItemElement(item))
+			if i < len(items)-1 {
+				elements = append(elements, map[string]any{"tag": "hr"})
+			}
+		}
+	}
+	if footer != "" {
+		elements = append(elements, map[string]any{"tag": "hr"})
+		elements = append(elements, map[string]any{
+			"tag":     "markdown",
+			"content": footer,
+		})
+	}
+	card := map[string]any{
+		"config": map[string]any{"wide_screen_mode": true},
+		"header": map[string]any{
+			"title":    map[string]string{"tag": "plain_text", "content": title},
+			"template": template,
+		},
+		"elements": elements,
+	}
+	b, _ := json.Marshal(card)
+	return string(b)
+}
+
+func renderProgressItemElement(item progressItem) map[string]any {
+	switch item.Kind {
+	case progressThinking:
+		return map[string]any{
+			"tag":     "markdown",
+			"content": "💭 **思考**\n" + formatProgressText(item.Text, false),
+		}
+	case progressToolUse:
+		title := "🔧 **工具调用**"
+		if item.ToolName != "" {
+			title += " `" + escapeInlineCode(item.ToolName) + "`"
+		}
+		body := formatProgressText(item.Text, true)
+		if body == "" {
+			body = "_无输入_"
+		}
+		return map[string]any{
+			"tag":     "markdown",
+			"content": title + "\n" + body,
+		}
+	case progressToolResult:
+		title := "🧾 **工具结果**"
+		if item.ToolName != "" {
+			title += " `" + escapeInlineCode(item.ToolName) + "`"
+		}
+		meta := progressResultMeta(item)
+		body := formatProgressText(item.Text, true)
+		if body == "" {
+			body = "_无输出_"
+		}
+		content := title
+		if meta != "" {
+			content += "\n" + meta
+		}
+		content += "\n" + body
+		return map[string]any{
+			"tag":     "markdown",
+			"content": content,
+		}
+	case progressError:
+		return map[string]any{
+			"tag":     "markdown",
+			"content": "❌ **错误**\n" + formatProgressText(item.Text, false),
+		}
+	default:
+		return map[string]any{
+			"tag":     "markdown",
+			"content": "📌 **更新**\n" + formatProgressText(item.Text, false),
+		}
+	}
+}
+
+func progressResultMeta(item progressItem) string {
+	parts := make([]string, 0, 2)
+	if item.Success != nil {
+		if *item.Success {
+			parts = append(parts, "状态: 成功")
+		} else {
+			parts = append(parts, "状态: 失败")
+		}
+	} else if item.Status != "" {
+		parts = append(parts, "状态: "+item.Status)
+	}
+	if item.ExitCode != nil {
+		parts = append(parts, fmt.Sprintf("退出码: `%d`", *item.ExitCode))
+	}
+	return strings.Join(parts, " | ")
+}
+
+func formatProgressText(text string, block bool) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	if strings.Contains(text, "```") {
+		return text
+	}
+	if block || strings.Contains(text, "\n") || len([]rune(text)) > 160 {
+		return "```text\n" + text + "\n```"
+	}
+	return text
+}
+
+func escapeInlineCode(text string) string {
+	return strings.ReplaceAll(strings.TrimSpace(text), "`", "'")
+}
+
+func (f *FeishuBot) finalizeProgressTurn(sessionID string, turnID uint64) (feishuReplyContext, string, bool) {
+	f.progressMu.Lock()
+	defer f.progressMu.Unlock()
+	state := f.progress[sessionID]
+	if state == nil || state.turnID != turnID {
+		return feishuReplyContext{}, "", false
+	}
+	finalText := state.acc.finalOutput()
+	rc := state.replyCtx
+	finalText = feishuFinalizeText(finalText, state.acc.errorText != "")
+	delete(f.progress, sessionID)
+	return rc, finalText, finalText != ""
+}
+
+func feishuFinalizeText(body string, failed bool) string {
+	body = strings.TrimSpace(body)
+	if failed {
+		if body == "" {
+			body = "会话执行失败。"
+		}
+		return "【本轮已结束，执行失败，可直接回复继续】\n" + body
+	}
+	if body == "" {
+		body = "本轮处理已完成。"
+	}
+	return "【本轮已结束，可直接回复继续】\n" + body
+}

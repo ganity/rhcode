@@ -50,11 +50,6 @@ func (c *CodexAdapter) Start(workspace string) error {
 		args = append(args, "--full-auto")
 	}
 
-	policyPath := filepath.Join(c.workspace, ".codex", "execpolicy.toml")
-	if _, err := os.Stat(policyPath); err == nil {
-		args = append(args, "--exec-policy", policyPath)
-	}
-
 	env := []string{fmt.Sprintf("RHCODE_SESSION_ID=%s", c.sessionID)}
 	return c.startProcess("codex", args, c.workspace, env)
 }

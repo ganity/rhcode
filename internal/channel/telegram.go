@@ -2,6 +2,7 @@ package channel
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/user/rhcode/internal/approval"
 	"github.com/user/rhcode/internal/core"
+	runtimepkg "github.com/user/rhcode/internal/runtime"
 	"github.com/user/rhcode/internal/session"
 )
 
@@ -44,15 +46,21 @@ type TelegramBot struct {
 	offset      int              // polling offset for getUpdates
 	connected   bool             // whether polling is active
 	pendingMu   sync.Mutex
-	pendingMsgs []pendingMessage  // buffered messages during disconnection
+	pendingMsgs []pendingMessage // buffered messages during disconnection
+	obsMu       sync.Mutex
+	observed    map[string]context.CancelFunc
+	awaitingMu  sync.Mutex
+	awaitingMap map[string]time.Time
 }
 
 // NewTelegramBot creates a new Telegram bot.
 func NewTelegramBot(cfg TelegramConfig) *TelegramBot {
 	return &TelegramBot{
-		config:   cfg,
-		client:   &http.Client{Timeout: 30 * time.Second},
-		userSess: make(map[int64]string),
+		config:      cfg,
+		client:      &http.Client{Timeout: 30 * time.Second},
+		userSess:    make(map[int64]string),
+		observed:    make(map[string]context.CancelFunc),
+		awaitingMap: make(map[string]time.Time),
 	}
 }
 
@@ -117,12 +125,12 @@ func (b *TelegramBot) pollUpdates() {
 					Text string `json:"text"`
 				} `json:"message"`
 				CallbackQuery *struct {
-					ID string `json:"id"`
+					ID   string `json:"id"`
 					From struct {
 						ID       int64  `json:"id"`
 						Username string `json:"username"`
 					} `json:"from"`
-					Data   string `json:"data"`
+					Data    string `json:"data"`
 					Message *struct {
 						Chat struct {
 							ID int64 `json:"id"`
@@ -229,7 +237,7 @@ func (b *TelegramBot) handleCommandText(userID int64, text string) string {
 	case "/new":
 		return b.handleNew(userID, args)
 	case "/list":
-		return b.handleList()
+		return b.handleList(userID)
 	case "/switch":
 		return b.handleSwitch(userID, args)
 	case "/stop":
@@ -253,7 +261,9 @@ func (b *TelegramBot) handleCommandText(userID int64, text string) string {
 			if err != nil {
 				return fmt.Sprintf("Error: %v", err)
 			}
-			return "" // No reply for forwarded input
+			b.markAwaitingOutput(sessID)
+			b.ensureObserved(sessID)
+			return "Sent to session, processing..."
 		}
 		return "Unknown command. Use /help to see available commands."
 	}
@@ -282,6 +292,117 @@ func (b *TelegramBot) handleMessage(userID int64, chatID int64, text string) {
 	reply := b.handleCommandText(userID, text)
 	if reply != "" {
 		b.sendText(chatID, reply)
+	}
+}
+
+func (b *TelegramBot) markAwaitingOutput(sessionID string) {
+	b.awaitingMu.Lock()
+	defer b.awaitingMu.Unlock()
+	b.awaitingMap[sessionID] = time.Now().Add(30 * time.Second)
+}
+
+func (b *TelegramBot) shouldAwaitOutput(sessionID string) bool {
+	b.awaitingMu.Lock()
+	defer b.awaitingMu.Unlock()
+	until, ok := b.awaitingMap[sessionID]
+	if !ok {
+		return false
+	}
+	if time.Now().After(until) {
+		delete(b.awaitingMap, sessionID)
+		return false
+	}
+	return true
+}
+
+func (b *TelegramBot) clearAwaitingOutput(sessionID string) {
+	b.awaitingMu.Lock()
+	defer b.awaitingMu.Unlock()
+	delete(b.awaitingMap, sessionID)
+}
+
+func (b *TelegramBot) ensureObserved(sessionID string) {
+	b.obsMu.Lock()
+	defer b.obsMu.Unlock()
+	if _, ok := b.observed[sessionID]; ok {
+		return
+	}
+	ch, unsubscribe, err := b.config.SessMgr.SubscribeRuntimeEvents(sessionID, 32)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	b.observed[sessionID] = func() {
+		cancel()
+		unsubscribe()
+	}
+	go b.observeRuntime(ctx, sessionID, ch)
+}
+
+func (b *TelegramBot) observeRuntime(ctx context.Context, sessionID string, events <-chan runtimepkg.Event) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case evt, ok := <-events:
+			if !ok {
+				b.clearAwaitingOutput(sessionID)
+				return
+			}
+			if !b.shouldAwaitOutput(sessionID) {
+				continue
+			}
+			msg := renderRuntimeEventForTelegram(evt)
+			if msg == "" {
+				continue
+			}
+			b.sendOutputToSessionUsers(sessionID, msg)
+			if evt.Type == runtimepkg.EventSessionDone || evt.Type == runtimepkg.EventSessionError {
+				b.clearAwaitingOutput(sessionID)
+			}
+		}
+	}
+}
+
+func (b *TelegramBot) sendOutputToSessionUsers(sessionID string, output string) {
+	if len(output) > 1500 {
+		output = output[:1500] + "\n... (output truncated)"
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for userID, activeSessionID := range b.userSess {
+		if activeSessionID == sessionID {
+			b.sendText(userID, output)
+		}
+	}
+}
+
+func renderRuntimeEventForTelegram(evt runtimepkg.Event) string {
+	switch evt.Type {
+	case runtimepkg.EventAssistantText:
+		return evt.Text
+	case runtimepkg.EventAssistantThinking:
+		if evt.Text == "" {
+			return ""
+		}
+		return "Thinking: " + strings.TrimSpace(evt.Text)
+	case runtimepkg.EventToolUse:
+		if evt.ToolInput == "" {
+			return fmt.Sprintf("Tool: %s", evt.ToolName)
+		}
+		return fmt.Sprintf("Tool %s:\n%s", evt.ToolName, strings.TrimSpace(evt.ToolInput))
+	case runtimepkg.EventToolResult:
+		if evt.ToolResult == "" {
+			return ""
+		}
+		return fmt.Sprintf("Tool Result %s:\n%s", evt.ToolName, strings.TrimSpace(evt.ToolResult))
+	case runtimepkg.EventSessionError:
+		if evt.Err != nil {
+			return "Session error: " + evt.Err.Error()
+		}
+		return "Session error."
+	default:
+		return ""
 	}
 }
 
@@ -324,7 +445,7 @@ func (b *TelegramBot) handleCallbackQuery(cb *struct {
 		ID       int64  `json:"id"`
 		Username string `json:"username"`
 	} `json:"from"`
-	Data   string `json:"data"`
+	Data    string `json:"data"`
 	Message *struct {
 		Chat struct {
 			ID int64 `json:"id"`
@@ -358,7 +479,7 @@ func (b *TelegramBot) SendOutputSummary(chatID int64, sessionName string, output
 type pendingPush struct {
 	chatID int64
 	text   string
- apprID string
+	apprID string
 }
 
 // listenPushEvents handles approval push events and sends Telegram notifications.
@@ -395,7 +516,7 @@ func (b *TelegramBot) listenPushEvents() {
 							pendingPushes = append(pendingPushes, pendingPush{
 								chatID: uid,
 								text:   text,
- apprID: evt.Approval.ID,
+								apprID: evt.Approval.ID,
 							})
 						}
 					}
@@ -533,15 +654,39 @@ func (b *TelegramBot) callAPI(method string, params map[string]interface{}, resu
 // GetActiveSession returns the current active session for a user.
 func (b *TelegramBot) getActiveSession(userID int64) string {
 	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return b.userSess[userID]
+	sessionID := b.userSess[userID]
+	b.mu.RUnlock()
+	if sessionID != "" {
+		return sessionID
+	}
+	if b.config.SessMgr == nil {
+		return ""
+	}
+	sid, err := b.config.SessMgr.GetPlatformActiveSession("telegram", strconv.FormatInt(userID, 10))
+	if err != nil {
+		return ""
+	}
+	if sid != "" {
+		b.setActiveSession(userID, sid)
+	}
+	return sid
 }
 
 // SetActiveSession sets the active session for a user.
 func (b *TelegramBot) setActiveSession(userID int64, sessionID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if sessionID == "" {
+		delete(b.userSess, userID)
+		if b.config.SessMgr != nil {
+			_ = b.config.SessMgr.SetPlatformActiveSession("telegram", strconv.FormatInt(userID, 10), "")
+		}
+		return
+	}
 	b.userSess[userID] = sessionID
+	if b.config.SessMgr != nil {
+		_ = b.config.SessMgr.SetPlatformActiveSession("telegram", strconv.FormatInt(userID, 10), sessionID)
+	}
 }
 
 // isAllowed checks if a Telegram user ID is in the allowed list.
@@ -583,33 +728,60 @@ func (b *TelegramBot) handleNew(userID int64, args []string) string {
 		name, agentType, workspace, sess.ID)
 }
 
-func (b *TelegramBot) handleList() string {
+func (b *TelegramBot) handleList(userID int64) string {
 	sessions := b.config.SessMgr.ListSessions()
 	if len(sessions) == 0 {
 		return "No active sessions."
 	}
 
+	current := b.getActiveSession(userID)
 	var sb strings.Builder
-	for _, s := range sessions {
-		sb.WriteString(fmt.Sprintf("- %s [%s] %s (%s)\n", s.Name, s.AgentType, s.Status, truncateID(s.ID)))
+	sb.WriteString("Sessions:\n")
+	for i, s := range sessions {
+		sb.WriteString(formatSessionListLineActive(i+1, s.ID == current, s.Name, string(s.AgentType), string(s.Status), s.Workspace, s.CreatedAt, s.ID))
+		sb.WriteString("\n")
 	}
+	sb.WriteString("* marks the current session\n")
+	sb.WriteString("Use /switch <index|name|session-id-prefix>.")
 	return sb.String()
 }
 
 func (b *TelegramBot) handleSwitch(userID int64, args []string) string {
 	if len(args) < 1 {
-		return "Usage: /switch <session-id-prefix>"
+		return "Usage: /switch <index|name|session-id-prefix>"
 	}
 
-	prefix := args[0]
 	sessions := b.config.SessMgr.ListSessions()
-	for _, s := range sessions {
-		if strings.HasPrefix(s.ID, prefix) {
+	target := strings.TrimSpace(args[0])
+	if idx, err := strconv.Atoi(target); err == nil {
+		if idx >= 1 && idx <= len(sessions) {
+			s := sessions[idx-1]
 			b.setActiveSession(userID, s.ID)
-			return fmt.Sprintf("Switched to session '%s' (%s)", s.Name, truncateID(s.ID))
+			return fmt.Sprintf("Switched to session #%d: '%s' [%s] (%s)", idx, s.Name, s.AgentType, truncateID(s.ID))
 		}
+		return "Index out of range. Use /list first."
 	}
-	return "Session not found."
+	matches := findSessionsByNameOrPrefix(target, sessions)
+	if len(matches) == 1 {
+		s := matches[0]
+		b.setActiveSession(userID, s.ID)
+		return fmt.Sprintf("Switched to session '%s' [%s] (%s)", s.Name, s.AgentType, truncateID(s.ID))
+	}
+	if len(matches) > 1 {
+		var sb strings.Builder
+		sb.WriteString("Multiple matches, use index:\n")
+		current := b.getActiveSession(userID)
+		for i, s := range sessions {
+			for _, m := range matches {
+				if s.ID == m.ID {
+					sb.WriteString(formatSessionListLineActive(i+1, s.ID == current, s.Name, string(s.AgentType), string(s.Status), s.Workspace, s.CreatedAt, s.ID))
+					sb.WriteString("\n")
+				}
+			}
+		}
+		return strings.TrimSpace(sb.String())
+	}
+	return "Session not found. Use /list first."
 }
 
 func (b *TelegramBot) handleStop(userID int64) string {
@@ -722,7 +894,7 @@ func (b *TelegramBot) helpText() string {
 Commands:
   /new <claude|codex> <name> [dir]  Create new session
   /list                             List sessions
-  /switch <id-prefix>               Switch active session
+  /switch <index|id-prefix>         Switch active session
   /pause                            Pause active session
   /resume                           Resume active session
   /stop                             Stop active session
@@ -733,14 +905,3 @@ Commands:
 
 Any other text is sent as input to the active session.`
 }
-
-// truncateID returns a shortened version of an ID.
-func truncateID(id string) string {
-	if len(id) > 12 {
-		return id[:12]
-	}
-	return id
-}
-
-// Ensure unused import is satisfied
-var _ = strconv.Itoa

@@ -101,9 +101,9 @@ func (s *SQLiteStore) migrate() error {
 		CREATE INDEX IF NOT EXISTS idx_audit_session_id ON audit_log(session_id);
 		CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_log(timestamp);
 
-		CREATE TABLE IF NOT EXISTS schedules (
-			id TEXT PRIMARY KEY,
-			name TEXT NOT NULL,
+			CREATE TABLE IF NOT EXISTS schedules (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL,
 			cron_expr TEXT NOT NULL,
 			agent_type TEXT NOT NULL,
 			workspace TEXT NOT NULL,
@@ -112,11 +112,103 @@ func (s *SQLiteStore) migrate() error {
 			last_run_at INTEGER DEFAULT NULL,
 			next_run_at INTEGER DEFAULT NULL,
 			created_at INTEGER NOT NULL
-		);
+			);
 
-		CREATE INDEX IF NOT EXISTS idx_schedules_enabled ON schedules(enabled);
+			CREATE INDEX IF NOT EXISTS idx_schedules_enabled ON schedules(enabled);
+
+			CREATE TABLE IF NOT EXISTS projects (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL,
+				description TEXT DEFAULT '',
+				created_at INTEGER NOT NULL
+			);
+
+			CREATE TABLE IF NOT EXISTS workspaces (
+				id TEXT PRIMARY KEY,
+				project_id TEXT NOT NULL,
+				name TEXT NOT NULL,
+				path TEXT NOT NULL,
+				description TEXT DEFAULT '',
+				created_at INTEGER NOT NULL,
+				FOREIGN KEY (project_id) REFERENCES projects(id)
+			);
+
+			CREATE INDEX IF NOT EXISTS idx_workspaces_project_id ON workspaces(project_id);
+
+			CREATE TABLE IF NOT EXISTS runtime_nodes (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL,
+				address TEXT DEFAULT '',
+				capabilities TEXT DEFAULT '',
+				status TEXT NOT NULL DEFAULT 'online',
+				created_at INTEGER NOT NULL
+			);
+
+			CREATE TABLE IF NOT EXISTS session_bindings (
+				platform TEXT NOT NULL,
+				user_id TEXT NOT NULL,
+				session_id TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				PRIMARY KEY (platform, user_id)
+			);
+
+			CREATE TABLE IF NOT EXISTS skills (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL,
+				type TEXT NOT NULL DEFAULT 'prompt',
+				description TEXT DEFAULT '',
+				content TEXT NOT NULL,
+				created_at INTEGER NOT NULL
+			);
+
+			CREATE TABLE IF NOT EXISTS tasks (
+				id TEXT PRIMARY KEY,
+				project_id TEXT NOT NULL,
+				workspace_id TEXT DEFAULT '',
+				runtime_id TEXT DEFAULT '',
+				title TEXT NOT NULL,
+				description TEXT DEFAULT '',
+				kind TEXT NOT NULL DEFAULT 'prompt',
+				skill_id TEXT DEFAULT '',
+				input TEXT DEFAULT '',
+				status TEXT NOT NULL DEFAULT 'pending',
+				agent_type TEXT DEFAULT '',
+				session_id TEXT DEFAULT '',
+				result TEXT DEFAULT '',
+				error TEXT DEFAULT '',
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				started_at INTEGER DEFAULT NULL,
+				completed_at INTEGER DEFAULT NULL,
+				FOREIGN KEY (project_id) REFERENCES projects(id),
+				FOREIGN KEY (workspace_id) REFERENCES workspaces(id),
+				FOREIGN KEY (runtime_id) REFERENCES runtime_nodes(id)
+			);
+
+			CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks(project_id);
+			CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 	`)
-	return err
+	if err != nil {
+		return err
+	}
+
+	// Best-effort additive migrations for existing databases.
+	migrations := []string{
+		`ALTER TABLE skills ADD COLUMN type TEXT NOT NULL DEFAULT 'prompt'`,
+		`ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'prompt'`,
+		`ALTER TABLE tasks ADD COLUMN skill_id TEXT DEFAULT ''`,
+		`ALTER TABLE tasks ADD COLUMN input TEXT DEFAULT ''`,
+		`ALTER TABLE tasks ADD COLUMN result TEXT DEFAULT ''`,
+		`ALTER TABLE tasks ADD COLUMN error TEXT DEFAULT ''`,
+		`ALTER TABLE tasks ADD COLUMN started_at INTEGER DEFAULT NULL`,
+		`ALTER TABLE tasks ADD COLUMN completed_at INTEGER DEFAULT NULL`,
+	}
+	for _, stmt := range migrations {
+		if _, migErr := s.db.Exec(stmt); migErr != nil && !strings.Contains(strings.ToLower(migErr.Error()), "duplicate column name") {
+			return migErr
+		}
+	}
+	return nil
 }
 
 // SaveSession inserts or updates a session.
@@ -549,5 +641,338 @@ func (s *SQLiteStore) UpdateScheduleLastRun(id string, lastRun, nextRun int64) e
 	_, err := s.db.Exec(`
 		UPDATE schedules SET last_run_at = ?, next_run_at = ? WHERE id = ?
 	`, lastRun, nextRun, id)
+	return err
+}
+
+// SaveProject inserts or updates a project.
+func (s *SQLiteStore) SaveProject(project *core.Project) error {
+	_, err := s.db.Exec(`
+		INSERT INTO projects (id, name, description, created_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = excluded.name,
+			description = excluded.description
+	`, project.ID, project.Name, project.Description, project.CreatedAt)
+	return err
+}
+
+// GetProject retrieves a project by ID.
+func (s *SQLiteStore) GetProject(id string) (*core.Project, error) {
+	row := s.db.QueryRow(`SELECT id, name, description, created_at FROM projects WHERE id = ?`, id)
+	var p core.Project
+	err := row.Scan(&p.ID, &p.Name, &p.Description, &p.CreatedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// ListProjects returns all projects.
+func (s *SQLiteStore) ListProjects() ([]*core.Project, error) {
+	rows, err := s.db.Query(`SELECT id, name, description, created_at FROM projects ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*core.Project
+	for rows.Next() {
+		var p core.Project
+		if err := rows.Scan(&p.ID, &p.Name, &p.Description, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &p)
+	}
+	return out, rows.Err()
+}
+
+// DeleteProject removes a project by ID.
+func (s *SQLiteStore) DeleteProject(id string) error {
+	_, err := s.db.Exec(`DELETE FROM projects WHERE id = ?`, id)
+	return err
+}
+
+// SaveWorkspace inserts or updates a workspace.
+func (s *SQLiteStore) SaveWorkspace(workspace *core.Workspace) error {
+	_, err := s.db.Exec(`
+		INSERT INTO workspaces (id, project_id, name, path, description, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			project_id = excluded.project_id,
+			name = excluded.name,
+			path = excluded.path,
+			description = excluded.description
+	`, workspace.ID, workspace.ProjectID, workspace.Name, workspace.Path, workspace.Description, workspace.CreatedAt)
+	return err
+}
+
+// GetWorkspace retrieves a workspace by ID.
+func (s *SQLiteStore) GetWorkspace(id string) (*core.Workspace, error) {
+	row := s.db.QueryRow(`SELECT id, project_id, name, path, description, created_at FROM workspaces WHERE id = ?`, id)
+	var w core.Workspace
+	err := row.Scan(&w.ID, &w.ProjectID, &w.Name, &w.Path, &w.Description, &w.CreatedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &w, nil
+}
+
+// ListWorkspaces returns workspaces, optionally filtered by project ID.
+func (s *SQLiteStore) ListWorkspaces(projectID string) ([]*core.Workspace, error) {
+	query := `SELECT id, project_id, name, path, description, created_at FROM workspaces`
+	var rows *sql.Rows
+	var err error
+	if projectID != "" {
+		query += ` WHERE project_id = ? ORDER BY created_at DESC`
+		rows, err = s.db.Query(query, projectID)
+	} else {
+		query += ` ORDER BY created_at DESC`
+		rows, err = s.db.Query(query)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*core.Workspace
+	for rows.Next() {
+		var w core.Workspace
+		if err := rows.Scan(&w.ID, &w.ProjectID, &w.Name, &w.Path, &w.Description, &w.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &w)
+	}
+	return out, rows.Err()
+}
+
+// DeleteWorkspace removes a workspace by ID.
+func (s *SQLiteStore) DeleteWorkspace(id string) error {
+	_, err := s.db.Exec(`DELETE FROM workspaces WHERE id = ?`, id)
+	return err
+}
+
+// SaveRuntimeNode inserts or updates a runtime node.
+func (s *SQLiteStore) SaveRuntimeNode(node *core.RuntimeNode) error {
+	_, err := s.db.Exec(`
+		INSERT INTO runtime_nodes (id, name, address, capabilities, status, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = excluded.name,
+			address = excluded.address,
+			capabilities = excluded.capabilities,
+			status = excluded.status
+	`, node.ID, node.Name, node.Address, node.Capabilities, node.Status, node.CreatedAt)
+	return err
+}
+
+// GetRuntimeNode retrieves a runtime node by ID.
+func (s *SQLiteStore) GetRuntimeNode(id string) (*core.RuntimeNode, error) {
+	row := s.db.QueryRow(`SELECT id, name, address, capabilities, status, created_at FROM runtime_nodes WHERE id = ?`, id)
+	var n core.RuntimeNode
+	err := row.Scan(&n.ID, &n.Name, &n.Address, &n.Capabilities, &n.Status, &n.CreatedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &n, nil
+}
+
+// ListRuntimeNodes returns all runtime nodes.
+func (s *SQLiteStore) ListRuntimeNodes() ([]*core.RuntimeNode, error) {
+	rows, err := s.db.Query(`SELECT id, name, address, capabilities, status, created_at FROM runtime_nodes ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*core.RuntimeNode
+	for rows.Next() {
+		var n core.RuntimeNode
+		if err := rows.Scan(&n.ID, &n.Name, &n.Address, &n.Capabilities, &n.Status, &n.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &n)
+	}
+	return out, rows.Err()
+}
+
+// DeleteRuntimeNode removes a runtime node by ID.
+func (s *SQLiteStore) DeleteRuntimeNode(id string) error {
+	_, err := s.db.Exec(`DELETE FROM runtime_nodes WHERE id = ?`, id)
+	return err
+}
+
+// SaveSkill inserts or updates a skill.
+func (s *SQLiteStore) SaveSkill(skill *core.Skill) error {
+	_, err := s.db.Exec(`
+		INSERT INTO skills (id, name, type, description, content, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = excluded.name,
+			type = excluded.type,
+			description = excluded.description,
+			content = excluded.content
+	`, skill.ID, skill.Name, skill.Type, skill.Description, skill.Content, skill.CreatedAt)
+	return err
+}
+
+// GetSkill retrieves a skill by ID.
+func (s *SQLiteStore) GetSkill(id string) (*core.Skill, error) {
+	row := s.db.QueryRow(`SELECT id, name, type, description, content, created_at FROM skills WHERE id = ?`, id)
+	var sk core.Skill
+	err := row.Scan(&sk.ID, &sk.Name, &sk.Type, &sk.Description, &sk.Content, &sk.CreatedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &sk, nil
+}
+
+// ListSkills returns all skills.
+func (s *SQLiteStore) ListSkills() ([]*core.Skill, error) {
+	rows, err := s.db.Query(`SELECT id, name, type, description, content, created_at FROM skills ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*core.Skill
+	for rows.Next() {
+		var sk core.Skill
+		if err := rows.Scan(&sk.ID, &sk.Name, &sk.Type, &sk.Description, &sk.Content, &sk.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &sk)
+	}
+	return out, rows.Err()
+}
+
+// DeleteSkill removes a skill by ID.
+func (s *SQLiteStore) DeleteSkill(id string) error {
+	_, err := s.db.Exec(`DELETE FROM skills WHERE id = ?`, id)
+	return err
+}
+
+// SaveTask inserts or updates a task.
+func (s *SQLiteStore) SaveTask(task *core.Task) error {
+	_, err := s.db.Exec(`
+		INSERT INTO tasks (id, project_id, workspace_id, runtime_id, title, description, kind, skill_id, input, status, agent_type, session_id, result, error, created_at, updated_at, started_at, completed_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			project_id = excluded.project_id,
+			workspace_id = excluded.workspace_id,
+			runtime_id = excluded.runtime_id,
+			title = excluded.title,
+			description = excluded.description,
+			kind = excluded.kind,
+			skill_id = excluded.skill_id,
+			input = excluded.input,
+			status = excluded.status,
+			agent_type = excluded.agent_type,
+			session_id = excluded.session_id,
+			result = excluded.result,
+			error = excluded.error,
+			updated_at = excluded.updated_at,
+			started_at = excluded.started_at,
+			completed_at = excluded.completed_at
+	`, task.ID, task.ProjectID, task.WorkspaceID, task.RuntimeID, task.Title, task.Description, task.Kind, task.SkillID, task.Input, task.Status, task.AgentType, task.SessionID, task.Result, task.Error, task.CreatedAt, task.UpdatedAt, task.StartedAt, task.CompletedAt)
+	return err
+}
+
+// GetTask retrieves a task by ID.
+func (s *SQLiteStore) GetTask(id string) (*core.Task, error) {
+	row := s.db.QueryRow(`SELECT id, project_id, workspace_id, runtime_id, title, description, kind, skill_id, input, status, agent_type, session_id, result, error, created_at, updated_at, started_at, completed_at FROM tasks WHERE id = ?`, id)
+	var t core.Task
+	var startedAt, completedAt sql.NullInt64
+	err := row.Scan(&t.ID, &t.ProjectID, &t.WorkspaceID, &t.RuntimeID, &t.Title, &t.Description, &t.Kind, &t.SkillID, &t.Input, &t.Status, &t.AgentType, &t.SessionID, &t.Result, &t.Error, &t.CreatedAt, &t.UpdatedAt, &startedAt, &completedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if startedAt.Valid {
+		t.StartedAt = &startedAt.Int64
+	}
+	if completedAt.Valid {
+		t.CompletedAt = &completedAt.Int64
+	}
+	return &t, nil
+}
+
+// ListTasks returns tasks, optionally filtered by project ID.
+func (s *SQLiteStore) ListTasks(projectID string) ([]*core.Task, error) {
+	query := `SELECT id, project_id, workspace_id, runtime_id, title, description, kind, skill_id, input, status, agent_type, session_id, result, error, created_at, updated_at, started_at, completed_at FROM tasks`
+	var rows *sql.Rows
+	var err error
+	if projectID != "" {
+		query += ` WHERE project_id = ? ORDER BY created_at DESC`
+		rows, err = s.db.Query(query, projectID)
+	} else {
+		query += ` ORDER BY created_at DESC`
+		rows, err = s.db.Query(query)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*core.Task
+	for rows.Next() {
+		var t core.Task
+		var startedAt, completedAt sql.NullInt64
+		if err := rows.Scan(&t.ID, &t.ProjectID, &t.WorkspaceID, &t.RuntimeID, &t.Title, &t.Description, &t.Kind, &t.SkillID, &t.Input, &t.Status, &t.AgentType, &t.SessionID, &t.Result, &t.Error, &t.CreatedAt, &t.UpdatedAt, &startedAt, &completedAt); err != nil {
+			return nil, err
+		}
+		if startedAt.Valid {
+			t.StartedAt = &startedAt.Int64
+		}
+		if completedAt.Valid {
+			t.CompletedAt = &completedAt.Int64
+		}
+		out = append(out, &t)
+	}
+	return out, rows.Err()
+}
+
+// DeleteTask removes a task by ID.
+func (s *SQLiteStore) DeleteTask(id string) error {
+	_, err := s.db.Exec(`DELETE FROM tasks WHERE id = ?`, id)
+	return err
+}
+
+// SetSessionBinding upserts a platform/user -> session binding.
+func (s *SQLiteStore) SetSessionBinding(platform string, userID string, sessionID string) error {
+	_, err := s.db.Exec(`
+		INSERT INTO session_bindings (platform, user_id, session_id, created_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(platform, user_id) DO UPDATE SET
+			session_id = excluded.session_id
+	`, platform, userID, sessionID, time.Now().Unix())
+	return err
+}
+
+// GetSessionBinding retrieves a platform/user -> session binding.
+func (s *SQLiteStore) GetSessionBinding(platform string, userID string) (string, error) {
+	row := s.db.QueryRow(`SELECT session_id FROM session_bindings WHERE platform = ? AND user_id = ?`, platform, userID)
+	var sessionID string
+	err := row.Scan(&sessionID)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return sessionID, nil
+}
+
+// DeleteSessionBinding removes a platform/user -> session binding.
+func (s *SQLiteStore) DeleteSessionBinding(platform string, userID string) error {
+	_, err := s.db.Exec(`DELETE FROM session_bindings WHERE platform = ? AND user_id = ?`, platform, userID)
 	return err
 }

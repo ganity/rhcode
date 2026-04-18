@@ -61,34 +61,34 @@ const (
 
 // ApprovalRequest represents a pending approval request.
 type ApprovalRequest struct {
-	ID          string         `json:"id"`
-	SessionID   string         `json:"session_id"`
-	AgentType   AgentType      `json:"agent_type"`
-	Tool        string         `json:"tool"`
-	Description string         `json:"description"`
-	Severity    Severity       `json:"severity"`
-	Status      ApprovalStatus `json:"status"`
-	CreatedAt   int64          `json:"created_at"`
-	ExpiresAt   int64          `json:"expires_at"`
-	ResolvedAt  *int64         `json:"resolved_at,omitempty"`
-	ResolvedVia string         `json:"resolved_via,omitempty"`
-	IdempotencyKey string      `json:"idempotency_key"`
+	ID             string         `json:"id"`
+	SessionID      string         `json:"session_id"`
+	AgentType      AgentType      `json:"agent_type"`
+	Tool           string         `json:"tool"`
+	Description    string         `json:"description"`
+	Severity       Severity       `json:"severity"`
+	Status         ApprovalStatus `json:"status"`
+	CreatedAt      int64          `json:"created_at"`
+	ExpiresAt      int64          `json:"expires_at"`
+	ResolvedAt     *int64         `json:"resolved_at,omitempty"`
+	ResolvedVia    string         `json:"resolved_via,omitempty"`
+	IdempotencyKey string         `json:"idempotency_key"`
 }
 
 // EventType represents the type of an event.
 type EventType string
 
 const (
-	EventSessionCreated      EventType = "session.created"
+	EventSessionCreated       EventType = "session.created"
 	EventSessionStatusChanged EventType = "session.status_changed"
-	EventSessionPaused       EventType = "session.paused"
-	EventSessionResumed      EventType = "session.resumed"
-	EventSessionStopped      EventType = "session.stopped"
-	EventApprovalRequested   EventType = "approval.requested"
-	EventApprovalResolved    EventType = "approval.resolved"
-	EventAgentOutput         EventType = "agent.output"
-	EventAgentNotification   EventType = "agent.notification"
-	EventAgentCrashed        EventType = "agent.crashed"
+	EventSessionPaused        EventType = "session.paused"
+	EventSessionResumed       EventType = "session.resumed"
+	EventSessionStopped       EventType = "session.stopped"
+	EventApprovalRequested    EventType = "approval.requested"
+	EventApprovalResolved     EventType = "approval.resolved"
+	EventAgentOutput          EventType = "agent.output"
+	EventAgentNotification    EventType = "agent.notification"
+	EventAgentCrashed         EventType = "agent.crashed"
 )
 
 // Event represents a system event.
@@ -107,14 +107,85 @@ func GenerateID(prefix string) string {
 
 // Schedule represents a scheduled (cron) task.
 type Schedule struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
-	CronExpr    string    `json:"cron_expr"`    // e.g., "0 9 * * 1-5" (weekdays at 9am)
-	AgentType   AgentType `json:"agent_type"`   // "claude" or "codex"
-	Workspace   string    `json:"workspace"`    // workspace directory
-	Prompt      string    `json:"prompt"`       // prompt to send to the agent
-	Enabled     bool      `json:"enabled"`      // whether the schedule is active
-	LastRunAt   *int64    `json:"last_run_at,omitempty"`
-	NextRunAt   *int64    `json:"next_run_at,omitempty"`
-	CreatedAt   int64     `json:"created_at"`
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	CronExpr  string    `json:"cron_expr"`  // e.g., "0 9 * * 1-5" (weekdays at 9am)
+	AgentType AgentType `json:"agent_type"` // "claude" or "codex"
+	Workspace string    `json:"workspace"`  // workspace directory
+	Prompt    string    `json:"prompt"`     // prompt to send to the agent
+	Enabled   bool      `json:"enabled"`    // whether the schedule is active
+	LastRunAt *int64    `json:"last_run_at,omitempty"`
+	NextRunAt *int64    `json:"next_run_at,omitempty"`
+	CreatedAt int64     `json:"created_at"`
+}
+
+// TaskStatus represents the lifecycle state of a task.
+type TaskStatus string
+
+const (
+	TaskPending   TaskStatus = "pending"
+	TaskRunning   TaskStatus = "running"
+	TaskCompleted TaskStatus = "completed"
+	TaskFailed    TaskStatus = "failed"
+	TaskCancelled TaskStatus = "cancelled"
+)
+
+// Project groups workspaces, tasks, and runtimes.
+type Project struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	CreatedAt   int64  `json:"created_at"`
+}
+
+// Workspace represents a working directory under a project.
+type Workspace struct {
+	ID          string `json:"id"`
+	ProjectID   string `json:"project_id"`
+	Name        string `json:"name"`
+	Path        string `json:"path"`
+	Description string `json:"description,omitempty"`
+	CreatedAt   int64  `json:"created_at"`
+}
+
+// RuntimeNode represents a local or remote execution runtime.
+type RuntimeNode struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Address      string `json:"address,omitempty"`
+	Capabilities string `json:"capabilities,omitempty"`
+	Status       string `json:"status"`
+	CreatedAt    int64  `json:"created_at"`
+}
+
+// Skill represents a reusable capability or prompt bundle.
+type Skill struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Type        string `json:"type"`
+	Description string `json:"description,omitempty"`
+	Content     string `json:"content"`
+	CreatedAt   int64  `json:"created_at"`
+}
+
+// Task is a project-scoped unit of work assigned to a workspace/runtime.
+type Task struct {
+	ID          string     `json:"id"`
+	ProjectID   string     `json:"project_id"`
+	WorkspaceID string     `json:"workspace_id,omitempty"`
+	RuntimeID   string     `json:"runtime_id,omitempty"`
+	Title       string     `json:"title"`
+	Description string     `json:"description,omitempty"`
+	Kind        string     `json:"kind,omitempty"` // prompt | skill
+	SkillID     string     `json:"skill_id,omitempty"`
+	Input       string     `json:"input,omitempty"`
+	Status      TaskStatus `json:"status"`
+	AgentType   AgentType  `json:"agent_type,omitempty"`
+	SessionID   string     `json:"session_id,omitempty"`
+	Result      string     `json:"result,omitempty"`
+	Error       string     `json:"error,omitempty"`
+	CreatedAt   int64      `json:"created_at"`
+	UpdatedAt   int64      `json:"updated_at"`
+	StartedAt   *int64     `json:"started_at,omitempty"`
+	CompletedAt *int64     `json:"completed_at,omitempty"`
 }

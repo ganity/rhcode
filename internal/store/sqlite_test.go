@@ -2,6 +2,7 @@ package store
 
 import (
 	"testing"
+	"time"
 
 	"github.com/user/rhcode/internal/core"
 )
@@ -223,5 +224,65 @@ func TestSQLiteStoreGetNonExistent(t *testing.T) {
 	}
 	if gotAppr != nil {
 		t.Error("Expected nil for non-existent approval")
+	}
+}
+
+func TestSQLiteStoreTaskLayerCRUD(t *testing.T) {
+	store, err := NewSQLiteStore(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatalf("Failed to create store: %v", err)
+	}
+	defer store.Close()
+
+	project := &core.Project{ID: "prj-1", Name: "Project 1", CreatedAt: time.Now().Unix()}
+	if err := store.SaveProject(project); err != nil {
+		t.Fatalf("SaveProject: %v", err)
+	}
+	if got, _ := store.GetProject("prj-1"); got == nil || got.Name != "Project 1" {
+		t.Fatalf("GetProject mismatch: %#v", got)
+	}
+
+	workspace := &core.Workspace{ID: "ws-1", ProjectID: "prj-1", Name: "Repo", Path: "/tmp/repo", CreatedAt: time.Now().Unix()}
+	if err := store.SaveWorkspace(workspace); err != nil {
+		t.Fatalf("SaveWorkspace: %v", err)
+	}
+	if got, _ := store.GetWorkspace("ws-1"); got == nil || got.Path != "/tmp/repo" {
+		t.Fatalf("GetWorkspace mismatch: %#v", got)
+	}
+
+	skill := &core.Skill{ID: "sk-1", Name: "Skill", Type: "prompt-template", Content: "hello", CreatedAt: time.Now().Unix()}
+	if err := store.SaveSkill(skill); err != nil {
+		t.Fatalf("SaveSkill: %v", err)
+	}
+	if got, _ := store.GetSkill("sk-1"); got == nil || got.Type != "prompt-template" {
+		t.Fatalf("GetSkill mismatch: %#v", got)
+	}
+
+	task := &core.Task{
+		ID:          "task-1",
+		ProjectID:   "prj-1",
+		WorkspaceID: "ws-1",
+		Title:       "Run",
+		Kind:        "skill",
+		SkillID:     "sk-1",
+		Status:      core.TaskPending,
+		CreatedAt:   time.Now().Unix(),
+		UpdatedAt:   time.Now().Unix(),
+	}
+	if err := store.SaveTask(task); err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+	if got, _ := store.GetTask("task-1"); got == nil || got.SkillID != "sk-1" {
+		t.Fatalf("GetTask mismatch: %#v", got)
+	}
+
+	if err := store.SetSessionBinding("feishu", "ou_1", "sess-1"); err != nil {
+		t.Fatalf("SetSessionBinding: %v", err)
+	}
+	if got, err := store.GetSessionBinding("feishu", "ou_1"); err != nil || got != "sess-1" {
+		t.Fatalf("GetSessionBinding = %q err=%v", got, err)
+	}
+	if err := store.DeleteSessionBinding("feishu", "ou_1"); err != nil {
+		t.Fatalf("DeleteSessionBinding: %v", err)
 	}
 }

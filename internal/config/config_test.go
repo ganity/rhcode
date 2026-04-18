@@ -46,12 +46,13 @@ idle_timeout_mins = 60
 [approval]
 timeout_secs = 600
 
-[telegram]
-token = "123456:ABC-DEF"
+	[telegram]
+	token = "123456:ABC-DEF"
 
-[feishu]
-webhook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/xxx"
-secret = "feishu-secret"
+	[feishu]
+	app_id = "cli_xxx"
+	app_secret = "feishu-secret"
+	enable_card = true
 
 [claude_code]
 default_model = "claude-sonnet-4-20250514"
@@ -88,8 +89,14 @@ db_path = "/data/rhcode.db"
 	if cfg.Telegram.Token != "123456:ABC-DEF" {
 		t.Errorf("Expected telegram token, got '%s'", cfg.Telegram.Token)
 	}
-	if cfg.Feishu.WebhookURL != "https://open.feishu.cn/open-apis/bot/v2/hook/xxx" {
-		t.Errorf("Expected feishu webhook URL, got '%s'", cfg.Feishu.WebhookURL)
+	if cfg.Feishu.AppID != "cli_xxx" {
+		t.Errorf("Expected feishu app ID, got '%s'", cfg.Feishu.AppID)
+	}
+	if cfg.Feishu.AppSecret != "feishu-secret" {
+		t.Errorf("Expected feishu app secret, got '%s'", cfg.Feishu.AppSecret)
+	}
+	if !cfg.Feishu.EnableCard {
+		t.Error("Expected feishu enable_card = true")
 	}
 	if cfg.Claude.DefaultModel != "claude-sonnet-4-20250514" {
 		t.Errorf("Expected claude model, got '%s'", cfg.Claude.DefaultModel)

@@ -163,6 +163,35 @@ func TestRestoreSessions(t *testing.T) {
 	}
 }
 
+func TestCreateSessionWorkspaceExclusive(t *testing.T) {
+	dbPath := t.TempDir() + "/test.db"
+	s, err := store.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to create store: %v", err)
+	}
+	defer s.Close()
+
+	mgr := NewManager(Config{
+		Store:    s,
+		HookBase: "http://localhost:8080/api/hooks",
+	})
+
+	ws := t.TempDir()
+	mgr.sessions["sess-existing"] = &core.Session{
+		ID:           "sess-existing",
+		Name:         "Existing",
+		AgentType:    core.AgentCodex,
+		Workspace:    ws,
+		Status:       core.StatusWorking,
+		CreatedAt:    time.Now().Unix(),
+		LastActiveAt: time.Now().Unix(),
+	}
+
+	if _, err := mgr.CreateSession("new", core.AgentCodex, ws); err == nil {
+		t.Fatal("expected workspace exclusivity error")
+	}
+}
+
 func TestGetWorkspacePath(t *testing.T) {
 	// Absolute path
 	result := getWorkspacePath("/base", "/absolute/path")

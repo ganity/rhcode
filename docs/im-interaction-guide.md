@@ -35,17 +35,19 @@ allowed_ids = [123456789]   # 允许的用户 ID，空列表 = 允许所有人
 
 ### 飞书 Bot
 
-1. 在飞书开放平台创建自定义机器人，获取 Webhook URL 和签名密钥
+1. 在飞书开放平台创建企业应用机器人，获取 `app_id` 和 `app_secret`
 2. 在 `config.toml` 中配置：
 
 ```toml
 [feishu]
-webhook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxx"
-secret = "your-signature-secret"
+app_id = "cli_xxxxxxxxxxxx"
+app_secret = "your-feishu-app-secret"
+enable_card = true
 ```
 
-3. 配置事件订阅：将 `POST /api/hooks/feishu` 作为回调地址
-4. 重启 rhcode 服务
+3. 在飞书开放平台启用机器人能力、消息事件订阅，并开启长连接模式
+4. 为应用授予消息读取和发送权限
+5. 重启 rhcode 服务
 
 ---
 

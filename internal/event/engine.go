@@ -13,11 +13,11 @@ import (
 
 // Engine manages event publishing, persistence, and subscription.
 type Engine struct {
-	mu        sync.RWMutex
+	mu         sync.RWMutex
 	eventStore store.EventStore // pluggable event persistence backend
-	subs      map[string]*Subscription
-	buffer    []*core.Event
-	bufSize   int
+	subs       map[string]*Subscription
+	buffer     []*core.Event
+	bufSize    int
 	bufCounter atomic.Int64
 	idCounter  atomic.Int64
 }
@@ -54,7 +54,7 @@ func NewEngine(cfg Config) *Engine {
 // Publish creates and publishes a new event.
 func (e *Engine) Publish(eventType core.EventType, sessionID string, data any) *core.Event {
 	evt := &core.Event{
-		ID:        fmt.Sprintf("evt-%d", e.idCounter.Add(1)),
+		ID:        fmt.Sprintf("evt-%d-%d", time.Now().UnixNano(), e.idCounter.Add(1)),
 		Type:      eventType,
 		SessionID: sessionID,
 		Data:      data,

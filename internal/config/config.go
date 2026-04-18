@@ -22,15 +22,15 @@ type Config struct {
 
 // HooksConfig holds custom hook script settings.
 type HooksConfig struct {
-	PreToolUse  string `toml:"pre_tool_use"`  // path to custom PreToolUse hook script
-	PostToolUse string `toml:"post_tool_use"` // path to custom PostToolUse hook script
+	PreToolUse   string `toml:"pre_tool_use"`  // path to custom PreToolUse hook script
+	PostToolUse  string `toml:"post_tool_use"` // path to custom PostToolUse hook script
 	Notification string `toml:"notification"`  // path to custom Notification hook script
 }
 
 // SchedulerConfig holds scheduler settings.
 type SchedulerConfig struct {
-	Enabled      bool `toml:"enabled"`
-	TickIntervalSecs int `toml:"tick_interval_secs"` // defaults to 60
+	Enabled          bool `toml:"enabled"`
+	TickIntervalSecs int  `toml:"tick_interval_secs"` // defaults to 60
 }
 
 // ServerConfig holds HTTP server settings.
@@ -60,8 +60,9 @@ type TelegramConfig struct {
 
 // FeishuConfig holds Feishu bot settings.
 type FeishuConfig struct {
-	WebhookURL string `toml:"webhook_url"`
-	Secret     string `toml:"secret"`
+	AppID      string `toml:"app_id"`
+	AppSecret  string `toml:"app_secret"`
+	EnableCard bool   `toml:"enable_card"`
 }
 
 // ClaudeConfig holds Claude Code specific settings.
@@ -216,10 +217,12 @@ func assignConfigValue(cfg *Config, section, key, value string) {
 		}
 	case "feishu":
 		switch key {
-		case "webhook_url":
-			cfg.Feishu.WebhookURL = unquote(value)
-		case "secret":
-			cfg.Feishu.Secret = unquote(value)
+		case "app_id":
+			cfg.Feishu.AppID = unquote(value)
+		case "app_secret":
+			cfg.Feishu.AppSecret = unquote(value)
+		case "enable_card":
+			cfg.Feishu.EnableCard = value == "true"
 		}
 	case "claude_code":
 		switch key {

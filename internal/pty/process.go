@@ -24,6 +24,7 @@ type Process struct {
 	StdoutCh chan []byte
 	DoneCh   chan error
 	done     bool
+	closed   bool
 	mu       sync.Mutex
 }
 
@@ -109,12 +110,16 @@ func (p *Process) Close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if p.closed {
+		return
+	}
 	if !p.done {
 		p.Cmd.Process.Kill()
 		p.done = true
 	}
 
 	p.Pty.Close()
+	p.closed = true
 	close(p.StdoutCh)
 }
 
@@ -126,7 +131,12 @@ func (p *Process) readOutput() {
 		if n > 0 {
 			data := make([]byte, n)
 			copy(data, buf[:n])
-			p.StdoutCh <- data
+			p.mu.Lock()
+			closed := p.closed
+			p.mu.Unlock()
+			if !closed {
+				p.StdoutCh <- data
+			}
 		}
 		if err != nil {
 			if err != io.EOF {

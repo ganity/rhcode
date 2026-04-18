@@ -47,7 +47,7 @@ type BaseAgent struct {
 	statusDetector *pty.StatusDetector
 	statusCh       chan []byte
 	sessionIDCh    chan []byte
-	eventCh        chan []byte  // fan-out channel for Event Engine
+	eventCh        chan []byte // fan-out channel for Event Engine
 	resultCh       chan pty.StatusResult
 	currentStatus  core.SessionStatus
 	hookEndpoint   string
@@ -246,6 +246,7 @@ func (ba *BaseAgent) setStatus(status core.SessionStatus) {
 
 // startProcess creates and starts the PTY process.
 func (ba *BaseAgent) startProcess(cmdStr string, args []string, workspace string, env []string) error {
+	log.Printf("[Agent] starting session=%s agent=%s cmd=%s args=%v workspace=%s", ba.sessionID, ba.agentType, cmdStr, args, workspace)
 	proc, err := ba.ptyMgr.Create(ba.sessionID, cmdStr, args, workspace, env)
 	if err != nil {
 		return fmt.Errorf("failed to start agent process: %w", err)
@@ -264,6 +265,7 @@ func (ba *BaseAgent) startProcess(cmdStr string, args []string, workspace string
 	// Watch for process exit
 	go func() {
 		exitErr := <-proc.DoneCh
+		log.Printf("[Agent] process exited session=%s agent=%s err=%v", ba.sessionID, ba.agentType, exitErr)
 		if ba.onProcessExit != nil {
 			ba.onProcessExit(ba.sessionID, exitErr)
 		}
@@ -401,6 +403,7 @@ func (ba *BaseAgent) resetIdleTimer() {
 		ba.setStatus(core.StatusPaused)
 	})
 }
+
 // stopIdleTimer stops the idle timeout timer.
 func (ba *BaseAgent) stopIdleTimer() {
 	if ba.idleTimer != nil {
@@ -441,8 +444,8 @@ func (ba *BaseAgent) stopZombieTimer() {
 
 // HookScriptsConfig holds paths to custom hook scripts.
 type HookScriptsConfig struct {
-	PreToolUse  string
-	PostToolUse string
+	PreToolUse   string
+	PostToolUse  string
 	Notification string
 }
 
@@ -493,7 +496,7 @@ func writeClaudeHookConfig(workspace string, hookEndpoint string, customHooks Ho
 
 	hooksMap := map[string]interface{}{
 		"hooks": map[string]interface{}{
-			"PreToolUse": preToolUseHooks,
+			"PreToolUse":   preToolUseHooks,
 			"Notification": notificationHooks,
 		},
 	}
