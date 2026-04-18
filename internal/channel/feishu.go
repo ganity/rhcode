@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -67,6 +69,8 @@ type FeishuBot struct {
 	progress    map[string]*feishuProgressState
 	turnSeq     map[string]uint64
 }
+
+const feishuTextProgressMinInterval = 12 * time.Second
 
 // NewFeishuBot creates a new Feishu bot.
 func NewFeishuBot(cfg FeishuConfig) *FeishuBot {
@@ -281,6 +285,14 @@ func (f *FeishuBot) handleCommandCardAction(action, openID string, event *callba
 			result = f.feishuHandleMode(openID, nil)
 		} else {
 			result = f.feishuHandleMode(openID, []string{mode})
+		}
+
+	case "model":
+		model, _ := event.Event.Action.Value["model"].(string)
+		if model == "" {
+			result = f.feishuHandleModel(openID, nil)
+		} else {
+			result = f.feishuHandleModel(openID, []string{model})
 		}
 
 	case "list":
@@ -661,6 +673,8 @@ func (f *FeishuBot) handleCommandText(openID string, text string) commandResult 
 		return f.feishuHandleDir(openID)
 	case "/mode":
 		return f.feishuHandleMode(openID, args)
+	case "/model":
+		return f.feishuHandleModel(openID, args)
 	case "/review":
 		return f.feishuHandleReview(openID, args)
 	case "/help":
@@ -784,19 +798,14 @@ func (f *FeishuBot) observeRuntime(ctx context.Context, sessionID string, events
 				if err := f.sendOrUpdateProgressCard(context.Background(), sessionID, snap.turnID, done); err != nil {
 					log.Printf("[Feishu] progress card update failed: %v, falling back to text mode", err)
 					f.setProgressMode(sessionID, snap.turnID, feishuReplyModeText)
-					// Flush accumulated items as text so no data is lost.
-					for _, it := range snap.acc.items {
-						msg := renderProgressItemAsText(it)
-						if msg != "" {
-							_ = f.sendOutputToSessionUsers(sessionID, msg)
-						}
-					}
-					if msg := renderRuntimeEventForIM(evt); msg != "" && evt.Type != runtimepkg.EventAssistantText {
-						_ = f.sendOutputToSessionUsers(sessionID, msg)
+				}
+			} else if !done {
+				msg := f.renderLegacyTextProgress(evt)
+				if msg != "" && f.shouldSendTextProgress(sessionID, snap.turnID, msg, 1500*time.Millisecond) {
+					if err := f.sendOutputToSessionUsers(sessionID, msg); err != nil {
+						log.Printf("[Feishu] text progress send failed session=%s turn=%d err=%v", sessionID, snap.turnID, err)
 					}
 				}
-			} else if msg := renderRuntimeEventForIM(evt); msg != "" && evt.Type != runtimepkg.EventAssistantText && !done {
-				_ = f.sendOutputToSessionUsers(sessionID, msg)
 			}
 			if done {
 				if err := f.sendFinalReply(sessionID, snap.turnID); err != nil {
@@ -848,19 +857,68 @@ func (f *FeishuBot) patchCard(ctx context.Context, messageID string, cardJSON st
 	return nil
 }
 
+func (f *FeishuBot) renderLegacyTextProgress(evt runtimepkg.Event) string {
+	switch evt.Type {
+	case runtimepkg.EventAssistantThinking:
+		return "💭 思考中..."
+	case runtimepkg.EventToolUse:
+		return renderRuntimeEventForIM(evt)
+	case runtimepkg.EventToolResult:
+		return renderRuntimeEventForIM(evt)
+	default:
+		return ""
+	}
+}
+
 func (f *FeishuBot) sendFinalReply(sessionID string, turnID uint64) error {
-	rc, finalText, ok := f.finalizeProgressTurn(sessionID, turnID)
+	rc, progressMessageID, startedAt, finalText, ok, hasStructuredProgress := f.finalizeProgressTurn(sessionID, turnID)
 	if !ok {
 		log.Printf("[Feishu] sendFinalReply: no progress state found session=%s turn=%d", sessionID, turnID)
 		return nil
 	}
+	if finalized := strings.TrimSpace(strings.TrimPrefix(finalText, "【本轮已结束，可直接回复继续】\n")); finalized == "已完成。" || finalized == "本轮处理已完成。" || finalized == "" {
+		if recovered := f.recoverFinalAssistantText(sessionID, startedAt); recovered != "" {
+			finalText = feishuFinalizeText(recovered, false)
+		}
+	}
 	if strings.TrimSpace(strings.TrimPrefix(finalText, "【本轮已结束，可直接回复继续】\n")) == "" {
 		log.Printf("[Feishu] sendFinalReply: final text is empty session=%s turn=%d", sessionID, turnID)
 	}
-	if err := f.sendFinalCardToReplyContext(rc, finalText); err == nil {
-		return nil
+	if f.config.EnableCard && !hasStructuredProgress && progressMessageID != "" {
+		if err := f.patchCard(context.Background(), progressMessageID, buildFinalMarkdownCardJSON(strings.TrimSpace(stripANSI(finalText)))); err == nil {
+			return nil
+		}
+	}
+	if f.config.EnableCard && hasStructuredProgress {
+		if err := f.sendFinalCardToReplyContext(rc, finalText); err == nil {
+			return nil
+		}
 	}
 	return f.sendFinalOutputToReplyContext(rc, finalText)
+}
+
+func (f *FeishuBot) recoverFinalAssistantText(sessionID string, startedAt time.Time) string {
+	if f.config.SessMgr == nil {
+		return ""
+	}
+	events := f.config.SessMgr.RecentRuntimeEvents(sessionID)
+	if len(events) == 0 {
+		return ""
+	}
+	var text string
+	for _, evt := range events {
+		if evt.Type != runtimepkg.EventAssistantText || strings.TrimSpace(evt.Text) == "" {
+			continue
+		}
+		if !startedAt.IsZero() && evt.Timestamp.Before(startedAt) {
+			continue
+		}
+		text = appendAssistantText(text, evt.Text)
+	}
+	if text != "" {
+		log.Printf("[Feishu] recovered final assistant text from manager buffer session=%s chars=%d", sessionID, len([]rune(text)))
+	}
+	return text
 }
 
 func (f *FeishuBot) sendOutputToSessionUsers(sessionID string, output string) error {
@@ -1023,6 +1081,139 @@ func (f *FeishuBot) buildModeCard(agentType, currentMode string) commandResult {
 		Actions:  actions,
 		Fallback: fmt.Sprintf("引擎: %s | 审批模式: %s", agentType, currentMode),
 	}
+}
+
+func (f *FeishuBot) buildModelCard(agentType, currentModel string) commandResult {
+	models := modelOptionsForAgent(core.AgentType(agentType), currentModel, f.config.SessMgr.GetDefaultModelForAgent(core.AgentType(agentType)))
+	actions := make([]cardAction, 0, len(models))
+	for _, m := range models {
+		btnType := "default"
+		if m == currentModel {
+			btnType = "primary"
+		}
+		actions = append(actions, cardAction{
+			Tag: "button", Text: m, Type: btnType,
+			Value: map[string]string{"action": "model", "model": m},
+		})
+	}
+	content := fmt.Sprintf("**引擎**: %s\n**当前模型**: `%s`", agentType, currentModel)
+	if currentModel == "" {
+		content = fmt.Sprintf("**引擎**: %s\n**当前模型**: 使用默认模型", agentType)
+	}
+	content += "\n\n_候选项来自当前会话/默认配置和本机 CLI 可接受的常用模型标识。选择后会立即重建当前会话。_"
+	return commandResult{
+		Title: "模型选择", Template: "indigo",
+		Content:  content,
+		Actions:  actions,
+		Fallback: strings.TrimSpace(fmt.Sprintf("引擎: %s | 当前模型: %s", agentType, currentModel)),
+	}
+}
+
+func modelOptionsForAgent(agentType core.AgentType, currentModel string, defaultModel string) []string {
+	seen := make(map[string]struct{})
+	add := func(dst *[]string, v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		if _, ok := seen[v]; ok {
+			return
+		}
+		seen[v] = struct{}{}
+		*dst = append(*dst, v)
+	}
+	var out []string
+	for _, v := range providerModelOptionsForAgent(agentType) {
+		add(&out, v)
+	}
+	add(&out, currentModel)
+	add(&out, defaultModel)
+	return out
+}
+
+func providerModelOptionsForAgent(agentType core.AgentType) []string {
+	baseURL, apiKey, err := codexProviderAuth()
+	if err != nil || baseURL == "" || apiKey == "" {
+		return nil
+	}
+	models, err := fetchProviderModels(baseURL, apiKey)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, m := range models {
+		switch agentType {
+		case core.AgentClaude:
+			if strings.HasPrefix(m, "claude-") {
+				out = append(out, m)
+			}
+		case core.AgentCodex:
+			if strings.HasPrefix(m, "gpt-") || strings.HasPrefix(m, "o") {
+				out = append(out, m)
+			}
+		}
+	}
+	return out
+}
+
+func codexProviderAuth() (string, string, error) {
+	authBytes, err := os.ReadFile("/home/jhz/.codex/auth.json")
+	if err != nil {
+		return "", "", err
+	}
+	var auth map[string]string
+	if err := json.Unmarshal(authBytes, &auth); err != nil {
+		return "", "", err
+	}
+	apiKey := strings.TrimSpace(auth["OPENAI_API_KEY"])
+	if apiKey == "" {
+		return "", "", fmt.Errorf("OPENAI_API_KEY missing")
+	}
+	cfgBytes, err := os.ReadFile("/home/jhz/.codex/config.toml")
+	if err != nil {
+		return "", "", err
+	}
+	baseURL := ""
+	for _, line := range strings.Split(string(cfgBytes), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "base_url") {
+			parts := strings.SplitN(line, "=", 2)
+			if len(parts) == 2 {
+				baseURL = strings.Trim(strings.TrimSpace(parts[1]), "\"")
+				break
+			}
+		}
+	}
+	return strings.TrimRight(baseURL, "/"), apiKey, nil
+}
+
+func fetchProviderModels(baseURL, apiKey string) ([]string, error) {
+	req, err := http.NewRequest(http.MethodGet, baseURL+"/v1/models", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var payload struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, err
+	}
+	models := make([]string, 0, len(payload.Data))
+	for _, item := range payload.Data {
+		if strings.TrimSpace(item.ID) != "" {
+			models = append(models, item.ID)
+		}
+	}
+	return models, nil
 }
 
 func renderRuntimeEventForIM(evt runtimepkg.Event) string {
@@ -1374,7 +1565,7 @@ func (f *FeishuBot) feishuHandleResume(openID string) commandResult {
 	}
 	return commandResult{
 		Title: "会话已恢复", Template: "green",
-		Content:  "会话已恢复运行。",
+		Content: "会话已恢复运行。",
 		Actions: []cardAction{
 			{Tag: "button", Text: "暂停", Type: "default", Value: map[string]string{"action": "pause", "session_id": sessID}},
 			{Tag: "button", Text: "停止", Type: "danger", Value: map[string]string{"action": "stop", "session_id": sessID}},
@@ -1453,6 +1644,43 @@ func (f *FeishuBot) feishuHandleMode(openID string, args []string) commandResult
 	return f.buildModeCard(string(sess.AgentType), currentMode)
 }
 
+func (f *FeishuBot) feishuHandleModel(openID string, args []string) commandResult {
+	sessID := f.getActiveSession(openID)
+	if sessID == "" {
+		return commandResult{
+			Title: "无活跃会话", Template: "orange",
+			Content:  "请先使用 /switch 切换到一个会话。",
+			Actions:  []cardAction{{Tag: "button", Text: "查看列表", Type: "default", Value: map[string]string{"action": "list"}}},
+			Fallback: "没有活跃会话。请先使用 /switch 切换。",
+		}
+	}
+	sess, err := f.config.SessMgr.GetSession(sessID)
+	if err != nil || sess == nil {
+		return commandResult{
+			Title: "错误", Template: "red",
+			Content:  "会话未找到。",
+			Fallback: "会话未找到。",
+		}
+	}
+	if len(args) > 0 {
+		model := strings.TrimSpace(args[0])
+		if err := f.config.SessMgr.SetSessionModel(sessID, model); err != nil {
+			return commandResult{
+				Title: "设置失败", Template: "red",
+				Content:  fmt.Sprintf("错误: %v", err),
+				Fallback: fmt.Sprintf("错误: %v", err),
+			}
+		}
+		sess.Model = model
+		return commandResult{
+			Title: "模型已更新", Template: "green",
+			Content:  fmt.Sprintf("**引擎**: %s\n**当前模型**: `%s`\n\n已重建当前会话，新模型现在生效。", sess.AgentType, model),
+			Fallback: fmt.Sprintf("模型已更新为 %s，已立即生效", model),
+		}
+	}
+	return f.buildModelCard(string(sess.AgentType), sess.Model)
+}
+
 func (f *FeishuBot) feishuHandleReview(openID string, args []string) commandResult {
 	sessID := f.getActiveSession(openID)
 	if sessID == "" {
@@ -1507,6 +1735,7 @@ func (f *FeishuBot) feishuHelpResult() commandResult {
 		"| `/stop` | 停止活跃会话 |\n" +
 		"| `/dir` | 显示工作目录 |\n" +
 		"| `/mode [strict|moderate|permissive]` | 显示/设置审批模式 |\n" +
+		"| `/model [name]` | 显示/切换当前会话模型 |\n" +
 		"| `/review [claude|codex]` | 用另一引擎进行代码审查 |\n" +
 		"| `/help` | 显示帮助 |\n\n" +
 		"其他文本将作为输入发送到活跃会话。"
@@ -1521,6 +1750,7 @@ func (f *FeishuBot) feishuHelpResult() commandResult {
 		"  /stop                              停止活跃会话\n" +
 		"  /dir                               显示工作目录\n" +
 		"  /mode [strict|moderate|permissive] 显示/设置审批模式\n" +
+		"  /model [name]                      显示/切换当前会话模型\n" +
 		"  /review [claude|codex]             用另一引擎进行代码审查\n" +
 		"  /help                              显示帮助\n\n" +
 		"其他文本将作为输入发送到活跃会话。"

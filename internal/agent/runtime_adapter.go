@@ -11,8 +11,8 @@ import (
 )
 
 // RuntimeAdapter adapts a structured runtime.Session to the legacy Agent interface.
-// It bridges runtime events to the PTY dispatcher system so that WebSocket
-// subscribers (terminal I/O) receive formatted output.
+// Structured runtime events are forwarded in from the session manager so there is
+// only one consumer of runtime.Events(), avoiding event loss from split reads.
 type RuntimeAdapter struct {
 	mu            sync.RWMutex
 	runtime       runtimepkg.Session
@@ -35,47 +35,42 @@ func NewRuntimeAdapter(rt runtimepkg.Session, cfg BaseConfig) *RuntimeAdapter {
 		baseCfg:       cfg,
 		dispatcher:    pty.NewOutputDispatcher(),
 	}
-	// Start bridging runtime events to the dispatcher
-	go a.bridgeEvents()
 	return a
 }
 
-// bridgeEvents reads structured runtime events and converts them to
-// formatted text output that gets broadcast to PTY subscribers (WebSocket).
-func (a *RuntimeAdapter) bridgeEvents() {
-	for evt := range a.runtime.Events() {
-		var output string
-		switch evt.Type {
-		case runtimepkg.EventAssistantText:
-			output = evt.Text
-		case runtimepkg.EventAssistantThinking:
-			output = "[thinking] " + evt.Text
-		case runtimepkg.EventToolUse:
-			output = fmt.Sprintf("[tool:%s] %s", evt.ToolName, evt.ToolInput)
-		case runtimepkg.EventToolResult:
-			status := ""
-			if evt.ToolSuccess != nil {
-				if *evt.ToolSuccess {
-					status = " ✓"
-				} else {
-					status = " ✗"
-				}
-			}
-			output = fmt.Sprintf("[tool-result:%s]%s %s", evt.ToolName, status, evt.ToolResult)
-		case runtimepkg.EventPermissionRequest:
-			output = fmt.Sprintf("[permission] %s", evt.PermissionText)
-		case runtimepkg.EventSessionDone:
-			output = "[session done]"
-		case runtimepkg.EventSessionError:
-			if evt.Err != nil {
-				output = fmt.Sprintf("[error] %s", evt.Err.Error())
+// HandleRuntimeEvent converts a structured runtime event into PTY-style output
+// for WebSocket subscribers.
+func (a *RuntimeAdapter) HandleRuntimeEvent(evt runtimepkg.Event) {
+	var output string
+	switch evt.Type {
+	case runtimepkg.EventAssistantText:
+		output = evt.Text
+	case runtimepkg.EventAssistantThinking:
+		output = "[thinking] " + evt.Text
+	case runtimepkg.EventToolUse:
+		output = fmt.Sprintf("[tool:%s] %s", evt.ToolName, evt.ToolInput)
+	case runtimepkg.EventToolResult:
+		status := ""
+		if evt.ToolSuccess != nil {
+			if *evt.ToolSuccess {
+				status = " ✓"
+			} else {
+				status = " ✗"
 			}
 		}
-		if output != "" {
-			a.dispatcher.Broadcast([]byte(output + "\n"))
+		output = fmt.Sprintf("[tool-result:%s]%s %s", evt.ToolName, status, evt.ToolResult)
+	case runtimepkg.EventPermissionRequest:
+		output = fmt.Sprintf("[permission] %s", evt.PermissionText)
+	case runtimepkg.EventSessionDone:
+		output = "[session done]"
+	case runtimepkg.EventSessionError:
+		if evt.Err != nil {
+			output = fmt.Sprintf("[error] %s", evt.Err.Error())
 		}
 	}
-	a.dispatcher.Stop()
+	if output != "" {
+		a.dispatcher.Broadcast([]byte(output + "\n"))
+	}
 }
 
 func (a *RuntimeAdapter) Start(workspace string) error {

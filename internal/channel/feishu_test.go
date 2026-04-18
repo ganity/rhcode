@@ -132,7 +132,7 @@ func TestFeishuSendFinalReplyDoesNotSuppressAssistantText(t *testing.T) {
 		Type: runtimepkg.EventSessionDone,
 	})
 
-	rc, finalText, ok := bot.finalizeProgressTurn("sess-1", turnID)
+	rc, _, _, finalText, ok, hasStructuredProgress := bot.finalizeProgressTurn("sess-1", turnID)
 	if !ok {
 		t.Fatal("expected finalized turn")
 	}
@@ -145,6 +145,9 @@ func TestFeishuSendFinalReplyDoesNotSuppressAssistantText(t *testing.T) {
 	wantBody := "first chunk\nsecond chunk"
 	if !strings.Contains(finalText, wantBody) {
 		t.Fatalf("final text = %q, want body containing %q", finalText, wantBody)
+	}
+	if hasStructuredProgress {
+		t.Fatal("expected no structured progress for assistant-text-only turn")
 	}
 	if _, ok := bot.getProgressSnapshot("sess-1"); ok {
 		t.Fatal("expected progress state to be cleared")
@@ -164,9 +167,9 @@ func TestBuildStructuredProgressCardJSON(t *testing.T) {
 	cardJSON := buildStructuredProgressCardJSON("处理中", "blue", []progressItem{
 		{Kind: progressThinking, Text: "分析项目结构"},
 		{Kind: progressToolUse, ToolName: "Bash", Text: "rg -n feishu internal"},
-	}, "本过程卡片已停止更新，完整答复见下一条消息。")
+	}, "这是预览文本", "本过程卡片已停止更新，完整答复见下一条消息。")
 
-	for _, want := range []string{"处理中", "分析项目结构", "Bash", "完整答复见下一条消息"} {
+	for _, want := range []string{"处理中", "这是预览文本", "分析项目结构", "Bash", "完整答复见下一条消息"} {
 		if !strings.Contains(cardJSON, want) {
 			t.Fatalf("card json missing %q: %s", want, cardJSON)
 		}
@@ -180,6 +183,89 @@ func TestFeishuFinalizeTextMarksCompletion(t *testing.T) {
 	}
 	if !strings.Contains(got, "最终答复") {
 		t.Fatalf("missing body: %s", got)
+	}
+}
+
+func TestFeishuBeginProgressTurnUsesTextModeWhenCardsDisabled(t *testing.T) {
+	bot := NewFeishuBot(FeishuConfig{EnableCard: false})
+
+	turnID := bot.beginProgressTurn("sess-1", feishuReplyContext{
+		chatID:    "chat-1",
+		messageID: "msg-1",
+		openID:    "ou-1",
+	})
+
+	snap, ok := bot.getProgressSnapshot("sess-1")
+	if !ok {
+		t.Fatal("expected progress snapshot")
+	}
+	if snap.turnID != turnID {
+		t.Fatalf("turn id = %d, want %d", snap.turnID, turnID)
+	}
+	if snap.mode != feishuReplyModeText {
+		t.Fatalf("mode = %q, want %q", snap.mode, feishuReplyModeText)
+	}
+}
+
+func TestFeishuRecoverFinalAssistantTextFromManagerBuffer(t *testing.T) {
+	bot := newFeishuTestBot(t)
+	startedAt := time.Now()
+	manager := bot.config.SessMgr
+
+	managerEvents := []runtimepkg.Event{
+		{SessionID: "sess-1", Type: runtimepkg.EventAssistantText, Text: "before", Timestamp: startedAt.Add(-time.Second)},
+		{SessionID: "sess-1", Type: runtimepkg.EventAssistantText, Text: "first chunk", Timestamp: startedAt.Add(time.Second)},
+		{SessionID: "sess-1", Type: runtimepkg.EventAssistantText, Text: "second chunk", Timestamp: startedAt.Add(2 * time.Second)},
+	}
+
+	manager.SeedRuntimeEventsForTest("sess-1", managerEvents)
+
+	got := bot.recoverFinalAssistantText("sess-1", startedAt)
+	want := "first chunk\nsecond chunk"
+	if got != want {
+		t.Fatalf("recovered text = %q, want %q", got, want)
+	}
+}
+
+func TestTurnAccumulatorHasStructuredProgress(t *testing.T) {
+	var acc turnAccumulator
+	acc.applyEvent(runtimepkg.Event{Type: runtimepkg.EventAssistantText, Text: "hello"}, 8)
+	if acc.hasStructuredProgress() {
+		t.Fatal("assistant text alone should not count as structured progress")
+	}
+	acc.applyEvent(runtimepkg.Event{Type: runtimepkg.EventToolUse, ToolName: "Bash", ToolInput: "pwd"}, 8)
+	if !acc.hasStructuredProgress() {
+		t.Fatal("tool use should count as structured progress")
+	}
+}
+
+func TestRecordProgressEventAccumulatesPreviewText(t *testing.T) {
+	bot := NewFeishuBot(FeishuConfig{EnableCard: true})
+	turnID := bot.beginProgressTurn("sess-1", feishuReplyContext{chatID: "chat-1", messageID: "msg-1", openID: "ou-1"})
+	bot.recordProgressEvent("sess-1", runtimepkg.Event{Type: runtimepkg.EventAssistantText, Text: "第一段"})
+	bot.recordProgressEvent("sess-1", runtimepkg.Event{Type: runtimepkg.EventAssistantText, Text: "第二段"})
+
+	snap, ok := bot.getProgressSnapshot("sess-1")
+	if !ok {
+		t.Fatal("expected progress snapshot")
+	}
+	if snap.turnID != turnID {
+		t.Fatalf("turn id = %d, want %d", snap.turnID, turnID)
+	}
+	if snap.previewText != "第一段\n第二段" {
+		t.Fatalf("preview text = %q", snap.previewText)
+	}
+}
+
+func TestFeishuShouldSendTextProgressThrottlesDuplicates(t *testing.T) {
+	bot := NewFeishuBot(FeishuConfig{EnableCard: false})
+	turnID := bot.beginProgressTurn("sess-1", feishuReplyContext{chatID: "chat-1", messageID: "msg-1", openID: "ou-1"})
+
+	if !bot.shouldSendTextProgress("sess-1", turnID, "处理中，正在调用 Bash ...", time.Minute) {
+		t.Fatal("expected first progress message to be allowed")
+	}
+	if bot.shouldSendTextProgress("sess-1", turnID, "处理中，正在调用 Bash ...", time.Minute) {
+		t.Fatal("expected duplicate progress message to be throttled")
 	}
 }
 

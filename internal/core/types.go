@@ -32,6 +32,7 @@ type Session struct {
 	Name           string        `json:"name"`
 	AgentType      AgentType     `json:"agent_type"`
 	Workspace      string        `json:"workspace"`
+	Model          string        `json:"model,omitempty"`
 	Status         SessionStatus `json:"status"`
 	AgentSessionID string        `json:"agent_session_id,omitempty"`
 	ApprovalMode   string        `json:"approval_mode,omitempty"` // per-session override: "strict"/"moderate"/"permissive"

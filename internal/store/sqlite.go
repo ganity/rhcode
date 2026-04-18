@@ -47,6 +47,7 @@ func (s *SQLiteStore) migrate() error {
 			name TEXT NOT NULL,
 			agent_type TEXT NOT NULL,
 			workspace TEXT NOT NULL,
+			model TEXT DEFAULT '',
 			status TEXT NOT NULL DEFAULT 'starting',
 			agent_session_id TEXT DEFAULT '',
 			approval_mode TEXT DEFAULT '',
@@ -194,6 +195,7 @@ func (s *SQLiteStore) migrate() error {
 
 	// Best-effort additive migrations for existing databases.
 	migrations := []string{
+		`ALTER TABLE sessions ADD COLUMN model TEXT DEFAULT ''`,
 		`ALTER TABLE skills ADD COLUMN type TEXT NOT NULL DEFAULT 'prompt'`,
 		`ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'prompt'`,
 		`ALTER TABLE tasks ADD COLUMN skill_id TEXT DEFAULT ''`,
@@ -214,18 +216,19 @@ func (s *SQLiteStore) migrate() error {
 // SaveSession inserts or updates a session.
 func (s *SQLiteStore) SaveSession(session *core.Session) error {
 	_, err := s.db.Exec(`
-		INSERT INTO sessions (id, name, agent_type, workspace, status, agent_session_id, approval_mode, created_at, last_active_at, paused_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO sessions (id, name, agent_type, workspace, model, status, agent_session_id, approval_mode, created_at, last_active_at, paused_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			agent_type = excluded.agent_type,
 			workspace = excluded.workspace,
+			model = excluded.model,
 			status = excluded.status,
 			agent_session_id = excluded.agent_session_id,
 			approval_mode = excluded.approval_mode,
 			last_active_at = excluded.last_active_at,
 			paused_at = excluded.paused_at
-	`, session.ID, session.Name, session.AgentType, session.Workspace,
+	`, session.ID, session.Name, session.AgentType, session.Workspace, session.Model,
 		session.Status, session.AgentSessionID, session.ApprovalMode,
 		session.CreatedAt, session.LastActiveAt, session.PausedAt)
 	return err
@@ -234,7 +237,7 @@ func (s *SQLiteStore) SaveSession(session *core.Session) error {
 // GetSession retrieves a session by ID.
 func (s *SQLiteStore) GetSession(id string) (*core.Session, error) {
 	row := s.db.QueryRow(`
-		SELECT id, name, agent_type, workspace, status, agent_session_id, approval_mode,
+		SELECT id, name, agent_type, workspace, model, status, agent_session_id, approval_mode,
 		       created_at, last_active_at, paused_at
 		FROM sessions WHERE id = ?
 	`, id)
@@ -245,7 +248,7 @@ func (s *SQLiteStore) GetSession(id string) (*core.Session, error) {
 	var approvalMode sql.NullString
 
 	err := row.Scan(&session.ID, &session.Name, &session.AgentType,
-		&session.Workspace, &session.Status, &agentSessionID, &approvalMode,
+		&session.Workspace, &session.Model, &session.Status, &agentSessionID, &approvalMode,
 		&session.CreatedAt, &session.LastActiveAt, &pausedAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -270,7 +273,7 @@ func (s *SQLiteStore) GetSession(id string) (*core.Session, error) {
 // ListSessions returns all sessions.
 func (s *SQLiteStore) ListSessions() ([]*core.Session, error) {
 	rows, err := s.db.Query(`
-		SELECT id, name, agent_type, workspace, status, agent_session_id, approval_mode,
+		SELECT id, name, agent_type, workspace, model, status, agent_session_id, approval_mode,
 		       created_at, last_active_at, paused_at
 		FROM sessions ORDER BY created_at DESC
 	`)
@@ -287,7 +290,7 @@ func (s *SQLiteStore) ListSessions() ([]*core.Session, error) {
 		var approvalMode sql.NullString
 
 		err := rows.Scan(&session.ID, &session.Name, &session.AgentType,
-			&session.Workspace, &session.Status, &agentSessionID, &approvalMode,
+			&session.Workspace, &session.Model, &session.Status, &agentSessionID, &approvalMode,
 			&session.CreatedAt, &session.LastActiveAt, &pausedAt)
 		if err != nil {
 			return nil, err

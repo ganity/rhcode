@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	runtimepkg "github.com/user/rhcode/internal/runtime"
 )
@@ -24,11 +25,15 @@ const (
 )
 
 type feishuProgressState struct {
-	turnID    uint64
-	mode      feishuReplyMode
-	replyCtx  feishuReplyContext
-	messageID string
-	acc       turnAccumulator
+	turnID         uint64
+	mode           feishuReplyMode
+	replyCtx       feishuReplyContext
+	messageID      string
+	startedAt      time.Time
+	lastTextSentAt time.Time
+	lastTextSent   string
+	acc            turnAccumulator
+	previewText    string
 }
 
 func (f *FeishuBot) beginProgressTurn(sessionID string, rc feishuReplyContext) uint64 {
@@ -41,9 +46,10 @@ func (f *FeishuBot) beginProgressTurn(sessionID string, rc feishuReplyContext) u
 		mode = feishuReplyModeCard
 	}
 	f.progress[sessionID] = &feishuProgressState{
-		turnID:   turnID,
-		mode:     mode,
-		replyCtx: rc,
+		turnID:    turnID,
+		mode:      mode,
+		replyCtx:  rc,
+		startedAt: time.Now(),
 	}
 	return turnID
 }
@@ -80,6 +86,29 @@ func (f *FeishuBot) setProgressMessageID(sessionID string, turnID uint64, messag
 	state.messageID = messageID
 }
 
+func (f *FeishuBot) shouldSendTextProgress(sessionID string, turnID uint64, msg string, minInterval time.Duration) bool {
+	f.progressMu.Lock()
+	defer f.progressMu.Unlock()
+	state := f.progress[sessionID]
+	if state == nil || state.turnID != turnID {
+		return false
+	}
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return false
+	}
+	now := time.Now()
+	if state.lastTextSent == msg && now.Sub(state.lastTextSentAt) < minInterval {
+		return false
+	}
+	if !state.lastTextSentAt.IsZero() && now.Sub(state.lastTextSentAt) < minInterval {
+		return false
+	}
+	state.lastTextSentAt = now
+	state.lastTextSent = msg
+	return true
+}
+
 func (f *FeishuBot) recordProgressEvent(sessionID string, evt runtimepkg.Event) {
 	f.progressMu.Lock()
 	defer f.progressMu.Unlock()
@@ -89,6 +118,9 @@ func (f *FeishuBot) recordProgressEvent(sessionID string, evt runtimepkg.Event) 
 		f.progress[sessionID] = state
 	}
 	state.acc.applyEvent(evt, 8)
+	if evt.Type == runtimepkg.EventAssistantText && strings.TrimSpace(evt.Text) != "" {
+		state.previewText = appendAssistantText(state.previewText, evt.Text)
+	}
 }
 
 func (f *FeishuBot) sendOrUpdateProgressCard(ctx context.Context, sessionID string, turnID uint64, done bool) error {
@@ -99,6 +131,7 @@ func (f *FeishuBot) sendOrUpdateProgressCard(ctx context.Context, sessionID stri
 	rc := state.replyCtx
 	messageID := state.messageID
 	items := state.acc.items
+	previewText := strings.TrimSpace(state.previewText)
 
 	title := "处理中"
 	template := "blue"
@@ -114,7 +147,7 @@ func (f *FeishuBot) sendOrUpdateProgressCard(ctx context.Context, sessionID stri
 			footer = "本过程卡片已停止更新，完整答复见下一条消息。"
 		}
 	}
-	cardJSON := buildStructuredProgressCardJSON(title, template, items, footer)
+	cardJSON := buildStructuredProgressCardJSON(title, template, items, previewText, footer)
 
 	// If card content exceeds the size limit, rebuild with compact items.
 	if len(cardJSON) > feishuProgressCardLimit {
@@ -122,7 +155,7 @@ func (f *FeishuBot) sendOrUpdateProgressCard(ctx context.Context, sessionID stri
 		for i, it := range items {
 			compact[i] = compactProgressItem(it)
 		}
-		cardJSON = buildStructuredProgressCardJSON(title, template, compact, footer)
+		cardJSON = buildStructuredProgressCardJSON(title, template, compact, previewText, footer)
 		log.Printf("[Feishu] progress card too large (%d bytes), rebuilt with compact items session=%s", len(cardJSON), sessionID)
 	}
 
@@ -150,14 +183,23 @@ func compactProgressItem(item progressItem) progressItem {
 	return c
 }
 
-func buildStructuredProgressCardJSON(title, template string, items []progressItem, footer string) string {
+func buildStructuredProgressCardJSON(title, template string, items []progressItem, previewText string, footer string) string {
 	elements := make([]map[string]any, 0, len(items)*2+3)
-	if len(items) == 0 {
+	if previewText != "" {
+		elements = append(elements, map[string]any{
+			"tag":     "markdown",
+			"content": formatProgressPreview(previewText),
+		})
+		if len(items) > 0 {
+			elements = append(elements, map[string]any{"tag": "hr"})
+		}
+	}
+	if len(items) == 0 && previewText == "" {
 		elements = append(elements, map[string]any{
 			"tag":     "markdown",
 			"content": "已发送到会话，处理中...",
 		})
-	} else {
+	} else if len(items) > 0 {
 		for i, item := range items {
 			elements = append(elements, renderProgressItemElement(item))
 			if i < len(items)-1 {
@@ -182,6 +224,17 @@ func buildStructuredProgressCardJSON(title, template string, items []progressIte
 	}
 	b, _ := json.Marshal(card)
 	return string(b)
+}
+
+func formatProgressPreview(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	if len([]rune(text)) > 1600 {
+		text = summarizeLongText(text, 1600)
+	}
+	return text
 }
 
 func renderProgressItemElement(item progressItem) map[string]any {
@@ -272,18 +325,21 @@ func escapeInlineCode(text string) string {
 	return strings.ReplaceAll(strings.TrimSpace(text), "`", "'")
 }
 
-func (f *FeishuBot) finalizeProgressTurn(sessionID string, turnID uint64) (feishuReplyContext, string, bool) {
+func (f *FeishuBot) finalizeProgressTurn(sessionID string, turnID uint64) (feishuReplyContext, string, time.Time, string, bool, bool) {
 	f.progressMu.Lock()
 	defer f.progressMu.Unlock()
 	state := f.progress[sessionID]
 	if state == nil || state.turnID != turnID {
-		return feishuReplyContext{}, "", false
+		return feishuReplyContext{}, "", time.Time{}, "", false, false
 	}
 	finalText := state.acc.finalOutput()
 	rc := state.replyCtx
+	progressMessageID := state.messageID
+	startedAt := state.startedAt
+	hasStructuredProgress := state.acc.hasStructuredProgress()
 	finalText = feishuFinalizeText(finalText, state.acc.errorText != "")
 	delete(f.progress, sessionID)
-	return rc, finalText, finalText != ""
+	return rc, progressMessageID, startedAt, finalText, finalText != "", hasStructuredProgress
 }
 
 func feishuFinalizeText(body string, failed bool) string {

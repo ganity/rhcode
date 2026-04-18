@@ -41,40 +41,46 @@ type Manager struct {
 	// auditLogger records auditable actions.
 	auditLogger *audit.Logger
 	// customHooks holds paths to custom hook scripts from config.
-	customHooks agent.HookScriptsConfig
+	customHooks        agent.HookScriptsConfig
+	defaultClaudeModel string
+	defaultCodexModel  string
 }
 
 // Config holds session manager configuration.
 type Config struct {
-	Store          store.Store
-	PTyMgr         any
-	HookBase       string
-	IdleTimeout    time.Duration
-	ZombieTimeout  time.Duration
-	OnCrash        func(sessionID string, exitErr error)
-	OnOutput       func(sessionID string, data []byte)
-	OnStatusChange func(sessionID string, newStatus core.SessionStatus)
-	AuditLogger    *audit.Logger
-	CustomHooks    agent.HookScriptsConfig
+	Store              store.Store
+	PTyMgr             any
+	HookBase           string
+	IdleTimeout        time.Duration
+	ZombieTimeout      time.Duration
+	OnCrash            func(sessionID string, exitErr error)
+	OnOutput           func(sessionID string, data []byte)
+	OnStatusChange     func(sessionID string, newStatus core.SessionStatus)
+	AuditLogger        *audit.Logger
+	CustomHooks        agent.HookScriptsConfig
+	DefaultClaudeModel string
+	DefaultCodexModel  string
 }
 
 // NewManager creates a new session manager.
 func NewManager(cfg Config) *Manager {
 	return &Manager{
-		store:          cfg.Store,
-		agents:         make(map[string]agent.Agent),
-		runtimes:       make(map[string]runtimepkg.Session),
-		eventSubs:      make(map[string][]chan runtimepkg.Event),
-		eventBufs:      make(map[string][]runtimepkg.Event),
-		sessions:       make(map[string]*core.Session),
-		hookBase:       cfg.HookBase,
-		idleTime:       cfg.IdleTimeout,
-		zombieTime:     cfg.ZombieTimeout,
-		onCrash:        cfg.OnCrash,
-		onOutput:       cfg.OnOutput,
-		onStatusChange: cfg.OnStatusChange,
-		auditLogger:    cfg.AuditLogger,
-		customHooks:    cfg.CustomHooks,
+		store:              cfg.Store,
+		agents:             make(map[string]agent.Agent),
+		runtimes:           make(map[string]runtimepkg.Session),
+		eventSubs:          make(map[string][]chan runtimepkg.Event),
+		eventBufs:          make(map[string][]runtimepkg.Event),
+		sessions:           make(map[string]*core.Session),
+		hookBase:           cfg.HookBase,
+		idleTime:           cfg.IdleTimeout,
+		zombieTime:         cfg.ZombieTimeout,
+		onCrash:            cfg.OnCrash,
+		onOutput:           cfg.OnOutput,
+		onStatusChange:     cfg.OnStatusChange,
+		auditLogger:        cfg.AuditLogger,
+		customHooks:        cfg.CustomHooks,
+		defaultClaudeModel: cfg.DefaultClaudeModel,
+		defaultCodexModel:  cfg.DefaultCodexModel,
 	}
 }
 
@@ -102,12 +108,13 @@ func (m *Manager) CreateSession(name string, agentType core.AgentType, workspace
 		Name:         name,
 		AgentType:    agentType,
 		Workspace:    workspace,
+		Model:        m.defaultModelForAgent(agentType),
 		Status:       core.StatusStarting,
 		CreatedAt:    now,
 		LastActiveAt: now,
 	}
 
-	rt, ag, err := m.newSessionRuntime(id, agentType, workspace, "")
+	rt, ag, err := m.newSessionRuntime(id, agentType, workspace, sess.Model, "")
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +208,7 @@ func (m *Manager) ResumeSession(id string) error {
 		return fmt.Errorf("session %s is not paused (status: %s)", id, sess.Status)
 	}
 
-	rt, ag, err := m.newSessionRuntime(id, sess.AgentType, sess.Workspace, sess.ApprovalMode)
+	rt, ag, err := m.newSessionRuntime(id, sess.AgentType, sess.Workspace, sess.Model, sess.ApprovalMode)
 	if err != nil {
 		return err
 	}
@@ -340,6 +347,24 @@ func (m *Manager) SubscribeRuntimeEvents(id string, bufSize int) (<-chan runtime
 	return ch, unsubscribe, nil
 }
 
+// RecentRuntimeEvents returns a copy of the buffered structured runtime events for a session.
+func (m *Manager) RecentRuntimeEvents(id string) []runtimepkg.Event {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	buf := m.eventBufs[id]
+	if len(buf) == 0 {
+		return nil
+	}
+	return append([]runtimepkg.Event(nil), buf...)
+}
+
+// SeedRuntimeEventsForTest injects buffered runtime events for tests.
+func (m *Manager) SeedRuntimeEventsForTest(id string, events []runtimepkg.Event) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.eventBufs[id] = append([]runtimepkg.Event(nil), events...)
+}
+
 // Store returns the underlying store for direct access (e.g., schedules).
 func (m *Manager) Store() store.Store {
 	return m.store
@@ -403,7 +428,7 @@ func (m *Manager) ReviewCode(sessionID string, reviewerAgentType core.AgentType)
 	}
 
 	reviewID := "review-" + generateID()
-	rt, _, err := m.newSessionRuntime(reviewID, reviewerAgentType, sess.Workspace, "strict")
+	rt, _, err := m.newSessionRuntime(reviewID, reviewerAgentType, sess.Workspace, m.defaultModelForAgent(reviewerAgentType), "strict")
 	if err != nil {
 		return "", err
 	}
@@ -479,13 +504,13 @@ func (m *Manager) RestoreSessions() error {
 	return nil
 }
 
-func (m *Manager) newSessionRuntime(id string, agentType core.AgentType, workspace string, approvalMode string) (runtimepkg.Session, agent.Agent, error) {
+func (m *Manager) newSessionRuntime(id string, agentType core.AgentType, workspace string, model string, approvalMode string) (runtimepkg.Session, agent.Agent, error) {
 	var rt runtimepkg.Session
 	switch agentType {
 	case core.AgentClaude:
-		rt = clauderuntime.New(workspace, "", id)
+		rt = clauderuntime.New(workspace, model, id)
 	case core.AgentCodex:
-		rt = codexruntime.New(workspace, "", id, approvalMode == "permissive")
+		rt = codexruntime.New(workspace, model, id, approvalMode == "permissive")
 	default:
 		return nil, nil, fmt.Errorf("unsupported agent type: %s", agentType)
 	}
@@ -552,9 +577,75 @@ func (m *Manager) newSessionRuntime(id string, agentType core.AgentType, workspa
 	return rt, ag, nil
 }
 
+func (m *Manager) defaultModelForAgent(agentType core.AgentType) string {
+	switch agentType {
+	case core.AgentClaude:
+		return m.defaultClaudeModel
+	case core.AgentCodex:
+		return m.defaultCodexModel
+	default:
+		return ""
+	}
+}
+
+func (m *Manager) SetSessionModel(id string, model string) error {
+	m.mu.Lock()
+	sess, ok := m.sessions[id]
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("session %s not found", id)
+	}
+	sess.Model = strings.TrimSpace(model)
+	active := sess.Status != core.StatusPaused && sess.Status != core.StatusStopped
+	oldAg := m.agents[id]
+	oldRt := m.runtimes[id]
+	if active {
+		delete(m.agents, id)
+		delete(m.runtimes, id)
+	}
+	if err := m.store.SaveSession(sess); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	m.mu.Unlock()
+
+	if !active {
+		return nil
+	}
+	if oldAg != nil {
+		_ = oldAg.Stop()
+	}
+	if oldRt != nil {
+		_ = oldRt.Close()
+	}
+
+	rt, ag, err := m.newSessionRuntime(id, sess.AgentType, sess.Workspace, sess.Model, sess.ApprovalMode)
+	if err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess.Status = core.StatusIdle
+	sess.LastActiveAt = time.Now().Unix()
+	m.runtimes[id] = rt
+	m.agents[id] = ag
+	return m.store.SaveSession(sess)
+}
+
+func (m *Manager) GetDefaultModelForAgent(agentType core.AgentType) string {
+	return m.defaultModelForAgent(agentType)
+}
+
 func (m *Manager) forwardRuntimeEvents(rt runtimepkg.Session) {
 	for evt := range rt.Events() {
 		log.Printf("[SessionManager] runtime event session=%s type=%s text=%q", evt.SessionID, evt.Type, truncateForSessionLog(evt.Text, 200))
+		m.mu.RLock()
+		ag := m.agents[evt.SessionID]
+		m.mu.RUnlock()
+		if ra, ok := ag.(*agent.RuntimeAdapter); ok {
+			ra.HandleRuntimeEvent(evt)
+		}
 		m.publishRuntimeEvent(evt)
 		m.applyRuntimeStatus(evt)
 		switch evt.Type {

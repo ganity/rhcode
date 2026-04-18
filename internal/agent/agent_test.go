@@ -1,12 +1,14 @@
 package agent
 
 import (
+	"bytes"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/user/rhcode/internal/core"
 	"github.com/user/rhcode/internal/pty"
+	runtimepkg "github.com/user/rhcode/internal/runtime"
 )
 
 func TestClaudeCodeAdapterCreation(t *testing.T) {
@@ -149,5 +151,28 @@ func TestWriteCodexExecPolicy(t *testing.T) {
 	policyPath := codexDir + "/execpolicy.toml"
 	if _, err := os.Stat(policyPath); os.IsNotExist(err) {
 		t.Error("Expected execpolicy.toml to exist")
+	}
+}
+
+func TestRuntimeAdapterHandleRuntimeEvent(t *testing.T) {
+	adapter := NewRuntimeAdapter(nil, BaseConfig{
+		SessionID: "test-runtime",
+		AgentType: core.AgentCodex,
+	})
+
+	outCh := adapter.dispatcher.AddOutputChannel(8)
+	adapter.HandleRuntimeEvent(runtimepkg.Event{
+		SessionID: "test-runtime",
+		Type:      runtimepkg.EventAssistantText,
+		Text:      "hello from runtime",
+	})
+
+	select {
+	case got := <-outCh:
+		if !bytes.Contains(got, []byte("hello from runtime")) {
+			t.Fatalf("unexpected output: %q", string(got))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for dispatcher output")
 	}
 }

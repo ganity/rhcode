@@ -32,6 +32,16 @@ type turnAccumulator struct {
 	done      bool
 }
 
+func (a *turnAccumulator) hasStructuredProgress() bool {
+	for _, item := range a.items {
+		switch item.Kind {
+		case progressThinking, progressToolUse, progressToolResult, progressError:
+			return true
+		}
+	}
+	return false
+}
+
 func (a *turnAccumulator) applyEvent(evt runtimepkg.Event, maxItems int) {
 	if item, ok := progressItemFromEvent(evt); ok {
 		a.items = append(a.items, item)
