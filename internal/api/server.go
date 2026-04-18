@@ -239,13 +239,23 @@ func (s *Server) handleResumeSession(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSendInput(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		Input string `json:"input"`
+		Input       string                   `json:"input"`
+		Attachments []core.AttachmentPayload `json:"attachments,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
-	if err := s.sessMgr.SendInput(id, req.Input); err != nil {
+	attachments := make([]core.Attachment, 0, len(req.Attachments))
+	for _, payload := range req.Attachments {
+		attachment, err := payload.Decode()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		attachments = append(attachments, attachment)
+	}
+	if err := s.sessMgr.SendInputWithAttachments(id, req.Input, attachments); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}

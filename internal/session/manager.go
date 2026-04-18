@@ -268,9 +268,15 @@ func (m *Manager) StopSession(id string) error {
 
 // SendInput sends user input to a session runtime.
 func (m *Manager) SendInput(id string, input string) error {
+	return m.SendInputWithAttachments(id, input, nil)
+}
+
+// SendInputWithAttachments sends user input and optional attachments to a session runtime.
+func (m *Manager) SendInputWithAttachments(id string, input string, attachments []core.Attachment) error {
 	m.mu.RLock()
 	sess, sessOk := m.sessions[id]
 	ag, agOk := m.agents[id]
+	rt, rtOk := m.runtimes[id]
 	m.mu.RUnlock()
 
 	if !sessOk {
@@ -282,7 +288,14 @@ func (m *Manager) SendInput(id string, input string) error {
 		}
 		m.mu.RLock()
 		ag, agOk = m.agents[id]
+		rt, rtOk = m.runtimes[id]
 		m.mu.RUnlock()
+	}
+	if len(attachments) > 0 {
+		if !rtOk || rt == nil {
+			return fmt.Errorf("runtime for session %s not available", id)
+		}
+		return rt.SendWithAttachments(strings.TrimRight(input, "\n"), attachments)
 	}
 	if !agOk || ag == nil {
 		return fmt.Errorf("agent for session %s not available", id)
@@ -390,17 +403,49 @@ func (m *Manager) SetApprovalMode(id string, mode string) error {
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	sess, ok := m.sessions[id]
 	if !ok {
+		m.mu.Unlock()
 		return fmt.Errorf("session %s not found", id)
 	}
+	prevMode := sess.ApprovalMode
 	sess.ApprovalMode = mode
-
+	requiresRestart := sess.AgentType == core.AgentCodex && (prevMode == "permissive") != (mode == "permissive") &&
+		sess.Status != core.StatusPaused && sess.Status != core.StatusStopped
+	oldAg := m.agents[id]
+	oldRt := m.runtimes[id]
+	if requiresRestart {
+		delete(m.agents, id)
+		delete(m.runtimes, id)
+	}
 	if m.auditLogger != nil {
 		m.auditLogger.Log(audit.ActionModeChange, id, "system", fmt.Sprintf("Set approval mode to %s", mode), "")
 	}
+	if err := m.store.SaveSession(sess); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	m.mu.Unlock()
+
+	if !requiresRestart {
+		return nil
+	}
+	if oldAg != nil {
+		_ = oldAg.Stop()
+	}
+	if oldRt != nil {
+		_ = oldRt.Close()
+	}
+	rt, ag, err := m.newSessionRuntime(id, sess.AgentType, sess.Workspace, sess.Model, sess.ApprovalMode)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess.Status = core.StatusIdle
+	sess.LastActiveAt = time.Now().Unix()
+	m.runtimes[id] = rt
+	m.agents[id] = ag
 	return m.store.SaveSession(sess)
 }
 

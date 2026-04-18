@@ -27,7 +27,10 @@ type TelegramConfig struct {
 	AllowedIDs []int64
 	SessMgr    *session.Manager
 	Broker     *approval.Broker
-	PushCh     <-chan approval.PushEvent
+	HookMgr    interface {
+		SetSessionMode(sessionID string, mode string)
+	}
+	PushCh <-chan approval.PushEvent
 }
 
 // pendingMessage represents a buffered message during disconnection.
@@ -875,6 +878,9 @@ func (b *TelegramBot) handleMode(userID int64, args []string) string {
 		}
 		if err := b.config.SessMgr.SetApprovalMode(sessID, mode); err != nil {
 			return fmt.Sprintf("Error: %v", err)
+		}
+		if b.config.HookMgr != nil {
+			b.config.HookMgr.SetSessionMode(sessID, mode)
 		}
 		return fmt.Sprintf("Approval mode set to: %s (engine: %s)", mode, sess.AgentType)
 	}

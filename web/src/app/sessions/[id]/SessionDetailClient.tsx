@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import {
+  AttachmentInput,
   useSessionDetail,
   useSessionApprovals,
   StructuredEvent,
@@ -292,9 +293,11 @@ export default function SessionDetailClient() {
   const { session, loading, events, sendInput, setMode } = useSessionDetail(id);
   const { approvals, approve, reject } = useSessionApprovals(id);
   const [input, setInput] = useState("");
+  const [attachments, setAttachments] = useState<AttachmentInput[]>([]);
   const [showTerminal, setShowTerminal] = useState(false);
   const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());
   const chatEndRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const chatMessages = eventToMessages(events);
 
@@ -307,9 +310,32 @@ export default function SessionDetailClient() {
   const cfg = session ? (statusConfig[session.status] || { dot: "bg-zinc-500", label: session.status }) : null;
 
   const handleSendInput = () => {
-    if (!input.trim()) return;
-    sendInput(input.trim());
+    if (!input.trim() && attachments.length === 0) return;
+    sendInput(input.trim(), attachments);
     setInput("");
+    setAttachments([]);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    const next: AttachmentInput[] = await Promise.all(files.map(async (file) => {
+      const data = await file.arrayBuffer();
+      const bytes = new Uint8Array(data);
+      let binary = "";
+      for (const b of bytes) binary += String.fromCharCode(b);
+      const base64 = btoa(binary);
+      const kind = file.type.startsWith("image/") ? "image" : "file";
+      return {
+        kind,
+        name: file.name,
+        mime_type: file.type || undefined,
+        data: base64,
+      };
+    }));
+    setAttachments(next);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -418,6 +444,13 @@ export default function SessionDetailClient() {
           {/* Input bar */}
           <div className="border-t border-zinc-800 dark:border-zinc-800 light:border-zinc-200 px-4 py-3 shrink-0">
             <div className="flex gap-2 max-w-3xl mx-auto">
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={handleFileChange}
+              />
               <textarea
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
@@ -433,8 +466,14 @@ export default function SessionDetailClient() {
                 }}
               />
               <button
+                onClick={() => fileInputRef.current?.click()}
+                className="px-3 py-2.5 rounded-xl bg-zinc-800 dark:bg-zinc-800 light:bg-zinc-100 border border-zinc-700 dark:border-zinc-700 light:border-zinc-300 text-xs text-zinc-300 shrink-0"
+              >
+                附件{attachments.length > 0 ? `(${attachments.length})` : ""}
+              </button>
+              <button
                 onClick={handleSendInput}
-                disabled={!input.trim() || session.status === "stopped"}
+                disabled={(!input.trim() && attachments.length === 0) || session.status === "stopped"}
                 className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-sm font-medium transition-colors shrink-0"
               >
                 发送

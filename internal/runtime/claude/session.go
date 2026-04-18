@@ -3,6 +3,7 @@ package claude
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -90,14 +91,25 @@ func (s *Session) Start(ctx context.Context) error {
 }
 
 func (s *Session) Send(prompt string) error {
+	return s.SendWithAttachments(prompt, nil)
+}
+
+func (s *Session) SendWithAttachments(prompt string, attachments []core.Attachment) error {
+	materialized, err := runtime.MaterializeAttachments(s.workDir, s.sessionID, attachments)
+	if err != nil {
+		return err
+	}
+	prompt = runtime.AppendFileAttachmentContext(prompt, materialized)
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if !s.alive || s.stdin == nil {
 		return fmt.Errorf("claude runtime session not running")
 	}
+	content := buildMessageContentBlocks(prompt, attachments)
 	payload := map[string]any{
 		"type":    "user",
-		"message": map[string]any{"role": "user", "content": prompt},
+		"message": map[string]any{"role": "user", "content": content},
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {
@@ -108,6 +120,61 @@ func (s *Session) Send(prompt string) error {
 	}
 	s.status = core.StatusWorking
 	return nil
+}
+
+func buildMessageContentBlocks(prompt string, attachments []core.Attachment) []map[string]any {
+	blocks := make([]map[string]any, 0, 1+len(attachments))
+	if strings.TrimSpace(prompt) != "" || len(attachments) == 0 {
+		blocks = append(blocks, map[string]any{
+			"type": "text",
+			"text": prompt,
+		})
+	}
+	for _, attachment := range attachments {
+		if !attachment.IsImage() {
+			continue
+		}
+		mediaType := strings.TrimSpace(attachment.MIMEType)
+		if mediaType == "" {
+			mediaType = inferImageMediaType(attachment.Name)
+		}
+		blocks = append(blocks, map[string]any{
+			"type": "image",
+			"source": map[string]any{
+				"type":       "base64",
+				"media_type": mediaType,
+				"data":       base64.StdEncoding.EncodeToString(attachment.Data),
+			},
+		})
+	}
+	return blocks
+}
+
+func inferImageMediaType(name string) string {
+	switch strings.ToLower(strings.TrimPrefix(filepathExt(name), ".")) {
+	case "jpg", "jpeg":
+		return "image/jpeg"
+	case "gif":
+		return "image/gif"
+	case "webp":
+		return "image/webp"
+	case "bmp":
+		return "image/bmp"
+	case "tif", "tiff":
+		return "image/tiff"
+	case "ico":
+		return "image/x-icon"
+	default:
+		return "image/png"
+	}
+}
+
+func filepathExt(name string) string {
+	idx := strings.LastIndex(name, ".")
+	if idx < 0 {
+		return ""
+	}
+	return name[idx:]
 }
 
 func (s *Session) Close() error {

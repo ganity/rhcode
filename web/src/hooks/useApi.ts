@@ -123,6 +123,13 @@ export interface StructuredEvent {
   [key: string]: unknown;
 }
 
+export interface AttachmentInput {
+  kind: "image" | "file";
+  name: string;
+  mime_type?: string;
+  data: string;
+}
+
 // ─── Config ──────────────────────────────────────────────────────────
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080";
@@ -411,12 +418,12 @@ export function useSessionDetail(id: string | null) {
     };
   }, [id]);
 
-  const sendInput = useCallback(async (input: string) => {
+  const sendInput = useCallback(async (input: string, attachments?: AttachmentInput[]) => {
     if (!id) return;
     await authFetch(`${API_BASE}/api/sessions/${id}/input`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ input }),
+      body: JSON.stringify({ input, attachments }),
     });
   }, [id]);
 

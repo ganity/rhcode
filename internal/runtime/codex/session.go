@@ -65,11 +65,27 @@ func (s *Session) Start(ctx context.Context) error {
 }
 
 func (s *Session) Send(prompt string) error {
+	return s.SendWithAttachments(prompt, nil)
+}
+
+func (s *Session) SendWithAttachments(prompt string, attachments []core.Attachment) error {
 	if !s.isAlive() {
 		return fmt.Errorf("codex runtime session closed")
 	}
 
-	args := s.buildExecArgs()
+	materialized, err := runtime.MaterializeAttachments(s.workDir, s.sessionID, attachments)
+	if err != nil {
+		return err
+	}
+	imagePaths := make([]string, 0, len(materialized))
+	for _, attachment := range materialized {
+		if attachment.IsImage() {
+			imagePaths = append(imagePaths, attachment.Path)
+		}
+	}
+	prompt = runtime.AppendFileAttachmentContext(prompt, materialized)
+
+	args := s.buildExecArgs(imagePaths)
 	cmd := exec.CommandContext(s.ctx, "codex", args...)
 	cmd.Dir = s.workDir
 	cmd.Stdin = strings.NewReader(prompt)
@@ -148,7 +164,7 @@ func (s *Session) CurrentStatus() core.SessionStatus {
 	return s.status
 }
 
-func (s *Session) buildExecArgs() []string {
+func (s *Session) buildExecArgs(imagePaths []string) []string {
 	args := []string{"exec", "--skip-git-repo-check"}
 	if s.threadID != "" {
 		args = []string{"exec", "resume", "--skip-git-repo-check"}
@@ -161,6 +177,9 @@ func (s *Session) buildExecArgs() []string {
 	}
 	if s.model != "" {
 		args = append(args, "--model", s.model)
+	}
+	for _, imagePath := range imagePaths {
+		args = append(args, "--image", imagePath)
 	}
 
 	if s.threadID != "" {

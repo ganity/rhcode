@@ -1,6 +1,10 @@
 package channel
 
 import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -334,5 +338,55 @@ func TestFindSessionsByNameOrPrefix(t *testing.T) {
 	}
 	if got := findSessionsByNameOrPrefix("demo", sessions); len(got) != 2 {
 		t.Fatalf("name match failed: %#v", got)
+	}
+}
+
+func TestDefaultPromptForAttachments(t *testing.T) {
+	if got := defaultPromptForAttachments([]core.Attachment{{Kind: core.AttachmentImage}}); !strings.Contains(got, "图片") {
+		t.Fatalf("image prompt = %q", got)
+	}
+	if got := defaultPromptForAttachments([]core.Attachment{{Kind: core.AttachmentFile}}); !strings.Contains(got, "文件") {
+		t.Fatalf("file prompt = %q", got)
+	}
+}
+
+func TestDownloadMessageAttachmentUnsupportedType(t *testing.T) {
+	bot := NewFeishuBot(FeishuConfig{})
+	_, err := bot.downloadMessageAttachment(context.Background(), "audio", "msg-1", "{}")
+	if err == nil || !strings.Contains(err.Error(), "unsupported message type") {
+		t.Fatalf("unexpected err: %v", err)
+	}
+}
+
+func TestDownloadMessageAttachmentValidatesKeys(t *testing.T) {
+	bot := NewFeishuBot(FeishuConfig{})
+	imageContent, _ := json.Marshal(map[string]string{})
+	_, err := bot.downloadMessageAttachment(context.Background(), "image", "msg-1", string(imageContent))
+	if err == nil || !strings.Contains(err.Error(), "missing image_key") {
+		t.Fatalf("unexpected image err: %v", err)
+	}
+
+	fileContent, _ := json.Marshal(map[string]string{})
+	_, err = bot.downloadMessageAttachment(context.Background(), "file", "msg-1", string(fileContent))
+	if err == nil || !strings.Contains(err.Error(), "missing file_key") {
+		t.Fatalf("unexpected file err: %v", err)
+	}
+}
+
+func TestExtractExistingFileRefs(t *testing.T) {
+	dir := t.TempDir()
+	imagePath := filepath.Join(dir, "a.png")
+	filePath := filepath.Join(dir, "b.txt")
+	if err := os.WriteFile(imagePath, []byte("img"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filePath, []byte("txt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	text := "生成结果在 " + imagePath + "，日志见 " + filePath + "。"
+	refs := extractExistingFileRefs(text)
+	if len(refs) != 2 {
+		t.Fatalf("refs = %#v", refs)
 	}
 }

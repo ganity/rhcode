@@ -328,6 +328,28 @@ func TestSendInputNoSession(t *testing.T) {
 	}
 }
 
+func TestSendInputInvalidAttachmentPayload(t *testing.T) {
+	server, store := setupTestServer(t)
+	defer store.Close()
+
+	body, _ := json.Marshal(map[string]any{
+		"input": "hello",
+		"attachments": []map[string]string{{
+			"kind": "file",
+			"name": "bad.txt",
+			"data": "%%%not-base64%%%",
+		}},
+	})
+	req := httptest.NewRequest("POST", "/api/sessions/nonexistent/input", bytes.NewReader(body))
+	req.SetPathValue("id", "nonexistent")
+	w := httptest.NewRecorder()
+	server.handleSendInput(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("Expected 400, got %d", w.Code)
+	}
+}
+
 func TestProjectAndTaskCRUD(t *testing.T) {
 	server, store := setupTestServer(t)
 	defer store.Close()

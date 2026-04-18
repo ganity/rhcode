@@ -25,15 +25,16 @@ const (
 )
 
 type feishuProgressState struct {
-	turnID         uint64
-	mode           feishuReplyMode
-	replyCtx       feishuReplyContext
-	messageID      string
-	startedAt      time.Time
-	lastTextSentAt time.Time
-	lastTextSent   string
-	acc            turnAccumulator
-	previewText    string
+	turnID          uint64
+	mode            feishuReplyMode
+	replyCtx        feishuReplyContext
+	messageID       string
+	startedAt       time.Time
+	lastTextSentAt  time.Time
+	lastTextSent    string
+	acc             turnAccumulator
+	previewText     string
+	lastPreviewSent string
 }
 
 func (f *FeishuBot) beginProgressTurn(sessionID string, rc feishuReplyContext) uint64 {
@@ -106,6 +107,34 @@ func (f *FeishuBot) shouldSendTextProgress(sessionID string, turnID uint64, msg 
 	}
 	state.lastTextSentAt = now
 	state.lastTextSent = msg
+	return true
+}
+
+func (f *FeishuBot) shouldUpdatePreviewCard(sessionID string, turnID uint64, preview string, minInterval time.Duration, minDelta int) bool {
+	f.progressMu.Lock()
+	defer f.progressMu.Unlock()
+	state := f.progress[sessionID]
+	if state == nil || state.turnID != turnID {
+		return false
+	}
+	preview = strings.TrimSpace(preview)
+	if preview == "" {
+		return false
+	}
+	now := time.Now()
+	if state.lastPreviewSent == "" {
+		state.lastPreviewSent = preview
+		state.lastTextSentAt = now
+		return true
+	}
+	if len([]rune(preview))-len([]rune(state.lastPreviewSent)) < minDelta && now.Sub(state.lastTextSentAt) < minInterval {
+		return false
+	}
+	if preview == state.lastPreviewSent {
+		return false
+	}
+	state.lastPreviewSent = preview
+	state.lastTextSentAt = now
 	return true
 }
 

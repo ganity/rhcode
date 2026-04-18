@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,7 +53,10 @@ type FeishuConfig struct {
 	EnableCard bool
 	SessMgr    *session.Manager
 	Broker     *approval.Broker
-	PushCh     <-chan approval.PushEvent
+	HookMgr    interface {
+		SetSessionMode(sessionID string, mode string)
+	}
+	PushCh <-chan approval.PushEvent
 }
 
 // FeishuBot implements a Feishu (Lark) app bot for IM interaction.
@@ -71,6 +76,8 @@ type FeishuBot struct {
 }
 
 const feishuTextProgressMinInterval = 12 * time.Second
+const feishuCardPreviewMinInterval = 1500 * time.Millisecond
+const feishuCardPreviewMinDelta = 40
 
 // NewFeishuBot creates a new Feishu bot.
 func NewFeishuBot(cfg FeishuConfig) *FeishuBot {
@@ -329,10 +336,10 @@ func (f *FeishuBot) handleMessageEvent(ctx context.Context, event *larkim.P2Mess
 	msg := event.Event.Message
 	sender := event.Event.Sender
 
-	if msg.MessageType == nil || *msg.MessageType != "text" || msg.Content == nil {
+	if sender.SenderId == nil || sender.SenderId.OpenId == nil {
 		return nil
 	}
-	if sender.SenderId == nil || sender.SenderId.OpenId == nil {
+	if msg.MessageType == nil || msg.Content == nil {
 		return nil
 	}
 
@@ -346,18 +353,37 @@ func (f *FeishuBot) handleMessageEvent(ctx context.Context, event *larkim.P2Mess
 		messageID = *msg.MessageId
 	}
 
-	var content struct {
-		Text string `json:"text"`
-	}
-	if err := json.Unmarshal([]byte(*msg.Content), &content); err != nil {
+	messageType := *msg.MessageType
+	text := ""
+	var attachments []core.Attachment
+	switch messageType {
+	case "text":
+		var content struct {
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal([]byte(*msg.Content), &content); err != nil {
+			return nil
+		}
+		text = strings.TrimSpace(content.Text)
+		if text == "" {
+			return nil
+		}
+	case "image", "file":
+		if messageID == "" {
+			return nil
+		}
+		attachment, err := f.downloadMessageAttachment(ctx, messageType, messageID, *msg.Content)
+		if err != nil {
+			log.Printf("[Feishu] failed to download %s attachment message_id=%s err=%v", messageType, messageID, err)
+			return f.replyText(ctx, feishuReplyContext{chatID: chatID, messageID: messageID, openID: openID}, fmt.Sprintf("读取%s附件失败: %v", messageType, err))
+		}
+		attachments = append(attachments, attachment)
+		text = defaultPromptForAttachments(attachments)
+	default:
+		log.Printf("[Feishu] ignoring unsupported message type=%s", messageType)
 		return nil
 	}
-
-	text := strings.TrimSpace(content.Text)
-	if text == "" {
-		return nil
-	}
-	log.Printf("[Feishu] inbound message open_id=%s chat_id=%s message_id=%s text=%q", openID, chatID, messageID, text)
+	log.Printf("[Feishu] inbound message open_id=%s chat_id=%s message_id=%s type=%s text=%q attachments=%d", openID, chatID, messageID, messageType, text, len(attachments))
 
 	if !strings.HasPrefix(text, "/") {
 		sessID := f.getActiveSession(openID)
@@ -366,7 +392,7 @@ func (f *FeishuBot) handleMessageEvent(ctx context.Context, event *larkim.P2Mess
 			return f.replyText(ctx, feishuReplyContext{chatID: chatID, messageID: messageID, openID: openID}, "没有活跃会话。请先使用 /switch 切换。")
 		}
 		log.Printf("[Feishu] forwarding message to session=%s", sessID)
-		if err := f.config.SessMgr.SendInput(sessID, text+"\n"); err != nil {
+		if err := f.config.SessMgr.SendInputWithAttachments(sessID, text+"\n", attachments); err != nil {
 			log.Printf("[Feishu] send input failed session=%s err=%v", sessID, err)
 			return f.replyText(ctx, feishuReplyContext{chatID: chatID, messageID: messageID, openID: openID}, fmt.Sprintf("错误: %v", err))
 		}
@@ -404,6 +430,102 @@ func (f *FeishuBot) handleMessageEvent(ctx context.Context, event *larkim.P2Mess
 		return nil
 	}
 	return f.replyText(ctx, rc, result.Fallback)
+}
+
+func defaultPromptForAttachments(attachments []core.Attachment) string {
+	if len(attachments) == 0 {
+		return ""
+	}
+	images := 0
+	files := 0
+	for _, attachment := range attachments {
+		if attachment.IsImage() {
+			images++
+			continue
+		}
+		files++
+	}
+	switch {
+	case images > 0 && files == 0:
+		return "请结合这张图片继续处理。"
+	case files > 0 && images == 0:
+		return "请结合这个文件继续处理。"
+	default:
+		return "请结合这些附件继续处理。"
+	}
+}
+
+func (f *FeishuBot) downloadMessageAttachment(ctx context.Context, messageType string, messageID string, rawContent string) (core.Attachment, error) {
+	switch messageType {
+	case "image":
+		var content struct {
+			ImageKey string `json:"image_key"`
+		}
+		if err := json.Unmarshal([]byte(rawContent), &content); err != nil {
+			return core.Attachment{}, fmt.Errorf("decode image content: %w", err)
+		}
+		if content.ImageKey == "" {
+			return core.Attachment{}, fmt.Errorf("missing image_key")
+		}
+		req := larkim.NewGetMessageResourceReqBuilder().
+			MessageId(messageID).
+			FileKey(content.ImageKey).
+			Type("image").
+			Build()
+		resp, err := f.client.Im.MessageResource.Get(ctx, req)
+		if err != nil {
+			return core.Attachment{}, err
+		}
+		if !resp.Success() {
+			return core.Attachment{}, fmt.Errorf("feishu get image resource failed: code=%d msg=%s", resp.Code, resp.Msg)
+		}
+		data, err := io.ReadAll(resp.File)
+		if err != nil {
+			return core.Attachment{}, fmt.Errorf("read image resource: %w", err)
+		}
+		name := strings.TrimSpace(resp.FileName)
+		if name == "" {
+			name = content.ImageKey + ".bin"
+		}
+		return core.Attachment{Kind: core.AttachmentImage, Name: name, Data: data}, nil
+	case "file":
+		var content struct {
+			FileKey  string `json:"file_key"`
+			FileName string `json:"file_name"`
+		}
+		if err := json.Unmarshal([]byte(rawContent), &content); err != nil {
+			return core.Attachment{}, fmt.Errorf("decode file content: %w", err)
+		}
+		if content.FileKey == "" {
+			return core.Attachment{}, fmt.Errorf("missing file_key")
+		}
+		req := larkim.NewGetMessageResourceReqBuilder().
+			MessageId(messageID).
+			FileKey(content.FileKey).
+			Type("file").
+			Build()
+		resp, err := f.client.Im.MessageResource.Get(ctx, req)
+		if err != nil {
+			return core.Attachment{}, err
+		}
+		if !resp.Success() {
+			return core.Attachment{}, fmt.Errorf("feishu get file resource failed: code=%d msg=%s", resp.Code, resp.Msg)
+		}
+		data, err := io.ReadAll(resp.File)
+		if err != nil {
+			return core.Attachment{}, fmt.Errorf("read file resource: %w", err)
+		}
+		name := strings.TrimSpace(resp.FileName)
+		if name == "" {
+			name = strings.TrimSpace(content.FileName)
+		}
+		if name == "" {
+			name = content.FileKey
+		}
+		return core.Attachment{Kind: core.AttachmentFile, Name: name, Data: data}, nil
+	default:
+		return core.Attachment{}, fmt.Errorf("unsupported message type: %s", messageType)
+	}
 }
 
 // HandleApprovalAction processes a Feishu card action callback.
@@ -594,6 +716,82 @@ func (f *FeishuBot) sendTextToChat(ctx context.Context, chatID string, text stri
 	}
 	if !resp.Success() {
 		return fmt.Errorf("feishu create chat message failed: code=%d msg=%s", resp.Code, resp.Msg)
+	}
+	return nil
+}
+
+func (f *FeishuBot) sendImageToChat(ctx context.Context, chatID string, imagePath string) error {
+	body, err := larkim.NewCreateImagePathReqBodyBuilder().
+		ImageType("message").
+		ImagePath(imagePath).
+		Build()
+	if err != nil {
+		return err
+	}
+	uploadResp, err := f.client.Im.Image.Create(ctx, larkim.NewCreateImageReqBuilder().Body(body).Build())
+	if err != nil {
+		return err
+	}
+	if !uploadResp.Success() || uploadResp.Data == nil || uploadResp.Data.ImageKey == nil {
+		return fmt.Errorf("feishu upload image failed: code=%d msg=%s", uploadResp.Code, uploadResp.Msg)
+	}
+	content, err := json.Marshal(map[string]string{"image_key": *uploadResp.Data.ImageKey})
+	if err != nil {
+		return err
+	}
+	req := larkim.NewCreateMessageReqBuilder().
+		ReceiveIdType(larkim.ReceiveIdTypeChatId).
+		Body(larkim.NewCreateMessageReqBodyBuilder().
+			ReceiveId(chatID).
+			MsgType("image").
+			Content(string(content)).
+			Build()).
+		Build()
+	resp, err := f.client.Im.Message.Create(ctx, req)
+	if err != nil {
+		return err
+	}
+	if !resp.Success() {
+		return fmt.Errorf("feishu create image message failed: code=%d msg=%s", resp.Code, resp.Msg)
+	}
+	return nil
+}
+
+func (f *FeishuBot) sendFileToChat(ctx context.Context, chatID string, filePath string) error {
+	name := filepath.Base(filePath)
+	body, err := larkim.NewCreateFilePathReqBodyBuilder().
+		FileType(strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")).
+		FileName(name).
+		FilePath(filePath).
+		Build()
+	if err != nil {
+		return err
+	}
+	uploadResp, err := f.client.Im.File.Create(ctx, larkim.NewCreateFileReqBuilder().Body(body).Build())
+	if err != nil {
+		return err
+	}
+	if !uploadResp.Success() || uploadResp.Data == nil || uploadResp.Data.FileKey == nil {
+		return fmt.Errorf("feishu upload file failed: code=%d msg=%s", uploadResp.Code, uploadResp.Msg)
+	}
+	content, err := json.Marshal(map[string]string{"file_key": *uploadResp.Data.FileKey})
+	if err != nil {
+		return err
+	}
+	req := larkim.NewCreateMessageReqBuilder().
+		ReceiveIdType(larkim.ReceiveIdTypeChatId).
+		Body(larkim.NewCreateMessageReqBodyBuilder().
+			ReceiveId(chatID).
+			MsgType("file").
+			Content(string(content)).
+			Build()).
+		Build()
+	resp, err := f.client.Im.Message.Create(ctx, req)
+	if err != nil {
+		return err
+	}
+	if !resp.Success() {
+		return fmt.Errorf("feishu create file message failed: code=%d msg=%s", resp.Code, resp.Msg)
 	}
 	return nil
 }
@@ -795,7 +993,14 @@ func (f *FeishuBot) observeRuntime(ctx context.Context, sessionID string, events
 			done := evt.Type == runtimepkg.EventSessionDone || evt.Type == runtimepkg.EventSessionError
 			log.Printf("[Feishu] runtime event session=%s turn=%d type=%s mode=%s done=%t", sessionID, snap.turnID, evt.Type, snap.mode, done)
 			if snap.mode == feishuReplyModeCard {
-				if err := f.sendOrUpdateProgressCard(context.Background(), sessionID, snap.turnID, done); err != nil {
+				if evt.Type == runtimepkg.EventAssistantText && !done {
+					if f.shouldUpdatePreviewCard(sessionID, snap.turnID, snap.previewText, feishuCardPreviewMinInterval, feishuCardPreviewMinDelta) {
+						if err := f.sendOrUpdateProgressCard(context.Background(), sessionID, snap.turnID, false); err != nil {
+							log.Printf("[Feishu] preview card update failed: %v, falling back to text mode", err)
+							f.setProgressMode(sessionID, snap.turnID, feishuReplyModeText)
+						}
+					}
+				} else if err := f.sendOrUpdateProgressCard(context.Background(), sessionID, snap.turnID, done); err != nil {
 					log.Printf("[Feishu] progress card update failed: %v, falling back to text mode", err)
 					f.setProgressMode(sessionID, snap.turnID, feishuReplyModeText)
 				}
@@ -891,10 +1096,14 @@ func (f *FeishuBot) sendFinalReply(sessionID string, turnID uint64) error {
 	}
 	if f.config.EnableCard && hasStructuredProgress {
 		if err := f.sendFinalCardToReplyContext(rc, finalText); err == nil {
+			_ = f.sendReferencedAttachments(rc, finalText)
 			return nil
 		}
 	}
-	return f.sendFinalOutputToReplyContext(rc, finalText)
+	if err := f.sendFinalOutputToReplyContext(rc, finalText); err != nil {
+		return err
+	}
+	return f.sendReferencedAttachments(rc, finalText)
 }
 
 func (f *FeishuBot) recoverFinalAssistantText(sessionID string, startedAt time.Time) string {
@@ -996,6 +1205,87 @@ func (f *FeishuBot) sendFinalCardToReplyContext(rc feishuReplyContext, output st
 		return f.sendCardToChat(context.Background(), rc.chatID, cardJSON)
 	}
 	return fmt.Errorf("missing feishu reply context for final card")
+}
+
+var fileRefPattern = regexp.MustCompile(`((?:/|\.{1,2}/|~/)[A-Za-z0-9._~/-]+)`)
+
+func extractExistingFileRefs(text string) []string {
+	matches := fileRefPattern.FindAllStringSubmatch(text, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	refs := make([]string, 0, len(matches))
+	for _, match := range matches {
+		if len(match) < 2 {
+			continue
+		}
+		candidate := strings.TrimSpace(match[1])
+		candidate = strings.Trim(candidate, ".,:;!\"'")
+		if candidate == "" || !isPathLike(candidate) {
+			continue
+		}
+		resolved := expandHomePath(candidate)
+		info, err := os.Stat(resolved)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if _, ok := seen[resolved]; ok {
+			continue
+		}
+		seen[resolved] = struct{}{}
+		refs = append(refs, resolved)
+	}
+	return refs
+}
+
+func isImagePath(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".ico":
+		return true
+	default:
+		return false
+	}
+}
+
+func expandHomePath(path string) string {
+	if strings.HasPrefix(path, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, path[2:])
+		}
+	}
+	if path == "~" {
+		if home, err := os.UserHomeDir(); err == nil {
+			return home
+		}
+	}
+	return path
+}
+
+func (f *FeishuBot) sendReferencedAttachments(rc feishuReplyContext, output string) error {
+	if rc.chatID == "" {
+		return nil
+	}
+	refs := extractExistingFileRefs(output)
+	if len(refs) == 0 {
+		return nil
+	}
+	var firstErr error
+	for _, ref := range refs {
+		var err error
+		if isImagePath(ref) {
+			err = f.sendImageToChat(context.Background(), rc.chatID, ref)
+		} else {
+			err = f.sendFileToChat(context.Background(), rc.chatID, ref)
+		}
+		if err != nil {
+			log.Printf("[Feishu] send referenced attachment failed path=%s err=%v", ref, err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
 }
 
 func (f *FeishuBot) sendCardToChat(ctx context.Context, chatID string, cardJSON string) error {
@@ -1633,6 +1923,9 @@ func (f *FeishuBot) feishuHandleMode(openID string, args []string) commandResult
 				Content:  fmt.Sprintf("错误: %v", err),
 				Fallback: fmt.Sprintf("错误: %v", err),
 			}
+		}
+		if f.config.HookMgr != nil {
+			f.config.HookMgr.SetSessionMode(sessID, mode)
 		}
 		currentMode := mode
 		return f.buildModeCard(string(sess.AgentType), currentMode)

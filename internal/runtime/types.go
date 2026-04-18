@@ -45,6 +45,7 @@ type Event struct {
 type Session interface {
 	Start(ctx context.Context) error
 	Send(prompt string) error
+	SendWithAttachments(prompt string, attachments []core.Attachment) error
 	Close() error
 	Interrupt() error
 	Events() <-chan Event
