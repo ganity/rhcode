@@ -38,7 +38,7 @@ func newFeishuTestBot(t *testing.T) *FeishuBot {
 func TestFeishuHelpCommand(t *testing.T) {
 	bot := NewFeishuBot(FeishuConfig{})
 	reply := bot.handleCommandText("ou_test", "/help")
-	if reply == "" {
+	if reply.Fallback == "" && reply.Content == "" {
 		t.Fatal("expected help text")
 	}
 }
@@ -46,7 +46,7 @@ func TestFeishuHelpCommand(t *testing.T) {
 func TestFeishuNewSessionValidation(t *testing.T) {
 	bot := NewFeishuBot(FeishuConfig{})
 	reply := bot.handleCommandText("ou_test", "/new")
-	if reply == "" {
+	if reply.Fallback == "" && reply.Content == "" {
 		t.Fatal("expected usage message")
 	}
 }
@@ -54,7 +54,7 @@ func TestFeishuNewSessionValidation(t *testing.T) {
 func TestFeishuUnknownCommandWithNoSession(t *testing.T) {
 	bot := NewFeishuBot(FeishuConfig{})
 	reply := bot.handleCommandText("ou_test", "hello")
-	if reply == "" {
+	if reply.Fallback == "" && reply.Content == "" {
 		t.Fatal("expected error message")
 	}
 }
@@ -67,7 +67,7 @@ func TestFeishuListSessions(t *testing.T) {
 	}
 
 	reply := bot.handleCommandText("ou_test", "/list")
-	if reply == "" {
+	if reply.Fallback == "" && reply.Content == "" {
 		t.Fatal("expected session list")
 	}
 }
@@ -231,8 +231,8 @@ func TestFeishuSwitchByIndex(t *testing.T) {
 	}
 
 	reply := bot.feishuHandleSwitch("ou_test", []string{"1"})
-	if !strings.Contains(reply, "已切换到会话 #1") {
-		t.Fatalf("unexpected reply: %s", reply)
+	if !strings.Contains(reply.Fallback, "已切换") && !strings.Contains(reply.Content, "已切换") {
+		t.Fatalf("unexpected reply: %+v", reply)
 	}
 }
 

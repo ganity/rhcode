@@ -38,17 +38,45 @@ func Handler() http.Handler {
 }
 
 // serveSPA serves a Single Page Application from the given filesystem.
-// It handles client-side routing by serving index.html for non-file requests.
+// It handles client-side routing by serving the correct HTML for each route.
+//
+// Resolution order:
+//  1. Exact file match (e.g. /_next/static/chunks/xxx.js)
+//  2. Append .html for extensionless paths (e.g. /login → login.html)
+//  3. For dynamic route segments, try parent/_placeholder.html
+//     (e.g. /sessions/abc123 → sessions/_placeholder.html)
+//  4. Fall back to index.html for unknown SPA routes
 func serveSPA(w http.ResponseWriter, r *http.Request, fsys fs.FS) {
 	path := strings.TrimPrefix(r.URL.Path, "/")
 	if path == "" {
 		path = "index.html"
 	}
 
-	// Try to open the file
+	// 1. Try exact file match
 	f, err := fsys.(fs.ReadFileFS).ReadFile(path)
 	if err != nil {
-		// File not found — serve index.html for client-side routing
+		// 2. For paths without an extension, try appending .html
+		if !strings.Contains(path, ".") {
+			htmlPath := path + ".html"
+			f, err = fsys.(fs.ReadFileFS).ReadFile(htmlPath)
+			if err == nil {
+				path = htmlPath
+			}
+		}
+	}
+	if err != nil {
+		// 3. For dynamic routes like /sessions/abc123, try sessions/_placeholder.html
+		if strings.Contains(path, "/") && !strings.Contains(path, ".") {
+			parts := strings.SplitN(path, "/", 2)
+			placeholderPath := parts[0] + "/_placeholder.html"
+			f, err = fsys.(fs.ReadFileFS).ReadFile(placeholderPath)
+			if err == nil {
+				path = placeholderPath
+			}
+		}
+	}
+	if err != nil {
+		// 4. Fall back to index.html for client-side routing
 		f, err = fsys.(fs.ReadFileFS).ReadFile("index.html")
 		if err != nil {
 			http.NotFound(w, r)

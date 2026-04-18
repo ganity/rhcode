@@ -327,7 +327,7 @@ func (b *TelegramBot) ensureObserved(sessionID string) {
 	if _, ok := b.observed[sessionID]; ok {
 		return
 	}
-	ch, unsubscribe, err := b.config.SessMgr.SubscribeRuntimeEvents(sessionID, 32)
+	ch, unsubscribe, err := b.config.SessMgr.SubscribeRuntimeEvents(sessionID, 128)
 	if err != nil {
 		return
 	}
@@ -382,25 +382,51 @@ func renderRuntimeEventForTelegram(evt runtimepkg.Event) string {
 	case runtimepkg.EventAssistantText:
 		return evt.Text
 	case runtimepkg.EventAssistantThinking:
-		if evt.Text == "" {
-			return ""
-		}
-		return "Thinking: " + strings.TrimSpace(evt.Text)
+		return "💭 Thinking..."
 	case runtimepkg.EventToolUse:
+		name := evt.ToolName
+		if name == "" {
+			name = "tool"
+		}
 		if evt.ToolInput == "" {
-			return fmt.Sprintf("Tool: %s", evt.ToolName)
+			return fmt.Sprintf("🔧 %s", name)
 		}
-		return fmt.Sprintf("Tool %s:\n%s", evt.ToolName, strings.TrimSpace(evt.ToolInput))
+		input := strings.TrimSpace(evt.ToolInput)
+		firstLine := input
+		if idx := strings.Index(input, "\n"); idx >= 0 {
+			firstLine = input[:idx]
+		}
+		if len([]rune(firstLine)) > 80 {
+			firstLine = string([]rune(firstLine)[:77]) + "..."
+		}
+		return fmt.Sprintf("🔧 %s: %s", name, firstLine)
 	case runtimepkg.EventToolResult:
-		if evt.ToolResult == "" {
-			return ""
+		name := evt.ToolName
+		if name == "" {
+			name = "tool"
 		}
-		return fmt.Sprintf("Tool Result %s:\n%s", evt.ToolName, strings.TrimSpace(evt.ToolResult))
+		result := strings.TrimSpace(evt.ToolResult)
+		runeCount := len([]rune(result))
+		if runeCount == 0 {
+			return fmt.Sprintf("🧾 %s: done", name)
+		}
+		if runeCount <= 200 {
+			return fmt.Sprintf("🧾 %s: %s", name, result)
+		}
+		lines := strings.SplitN(result, "\n", 3)
+		preview := lines[0]
+		if len(lines) > 1 && len([]rune(preview))+len([]rune(lines[1])) < 120 {
+			preview += "\n" + lines[1]
+		}
+		if len([]rune(preview)) > 120 {
+			preview = string([]rune(preview)[:117]) + "..."
+		}
+		return fmt.Sprintf("🧾 %s:\n%s\n... (%d chars total)", name, preview, runeCount)
 	case runtimepkg.EventSessionError:
 		if evt.Err != nil {
-			return "Session error: " + evt.Err.Error()
+			return "❌ Error: " + evt.Err.Error()
 		}
-		return "Session error."
+		return "❌ Session error."
 	default:
 		return ""
 	}

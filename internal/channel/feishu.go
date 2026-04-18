@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,25 @@ import (
 	runtimepkg "github.com/user/rhcode/internal/runtime"
 	"github.com/user/rhcode/internal/session"
 )
+
+// commandResult represents a structured response from a slash command.
+// When EnableCard is true, it renders as an interactive Feishu card;
+// otherwise the Fallback plain text is sent.
+type commandResult struct {
+	Title    string       // card header title
+	Template string       // card header color: blue/green/red/orange/turquoise
+	Content  string       // markdown body
+	Actions  []cardAction // interactive buttons (only shown when EnableCard=true)
+	Fallback string       // plain-text fallback when cards are disabled
+}
+
+// cardAction represents a button in a Feishu interactive card.
+type cardAction struct {
+	Tag   string            // "button"
+	Text  string            // button label
+	Type  string            // primary / danger / default
+	Value map[string]string // payload carried on click
+}
 
 // FeishuConfig holds Feishu bot configuration.
 type FeishuConfig struct {
@@ -69,9 +89,11 @@ func (f *FeishuBot) Start() error {
 
 	eventHandler := dispatcher.NewEventDispatcher("", "").
 		OnP2MessageReceiveV1(func(ctx context.Context, event *larkim.P2MessageReceiveV1) error {
+			log.Printf("[Feishu] event received: P2MessageReceiveV1")
 			return f.handleMessageEvent(ctx, event)
 		}).
 		OnP2CardActionTrigger(func(ctx context.Context, event *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error) {
+			log.Printf("[Feishu] event received: P2CardActionTrigger, event=%+v", event != nil)
 			return f.handleCardAction(event)
 		})
 
@@ -98,30 +120,192 @@ func (f *FeishuBot) handleCardAction(event *callback.CardActionTriggerEvent) (*c
 	}
 
 	action, _ := event.Event.Action.Value["action"].(string)
-	approvalID, _ := event.Event.Action.Value["approval_id"].(string)
-	if action == "" || approvalID == "" {
+	if action == "" {
 		return nil, nil
 	}
 
-	approved := action == "approve"
-	result, err := f.HandleApprovalAction(approvalID, approved, "feishu")
-	if err != nil {
-		log.Printf("[Feishu] Approval action error: %v", err)
+	log.Printf("[Feishu] card action received: action=%q, value=%v", action, event.Event.Action.Value)
+
+	// Approval actions (approve/reject)
+	if action == "approve" || action == "reject" {
+		approvalID, _ := event.Event.Action.Value["approval_id"].(string)
+		if approvalID == "" {
+			return nil, nil
+		}
+		approved := action == "approve"
+		result, err := f.HandleApprovalAction(approvalID, approved, "feishu")
+		if err != nil {
+			log.Printf("[Feishu] Approval action error: %v", err)
+			return &callback.CardActionTriggerResponse{
+				Toast: &callback.Toast{Type: "danger", Content: "审批处理失败"},
+			}, nil
+		}
 		return &callback.CardActionTriggerResponse{
-			Toast: &callback.Toast{Type: "danger", Content: "审批处理失败"},
+			Toast: &callback.Toast{Type: "success", Content: result},
+			Card: &callback.Card{Type: "raw", Data: map[string]any{
+				"config": map[string]any{"wide_screen_mode": true},
+				"header": map[string]any{
+					"title":    map[string]string{"tag": "plain_text", "content": "审批已处理"},
+					"template": "green",
+				},
+				"elements": []map[string]any{{"tag": "markdown", "content": result}},
+			}},
 		}, nil
 	}
 
-	return &callback.CardActionTriggerResponse{
-		Toast: &callback.Toast{Type: "success", Content: result},
-		Card: &callback.Card{Type: "raw", Data: map[string]any{
-			"config": map[string]any{"wide_screen_mode": true},
-			"header": map[string]any{
-				"title":    map[string]string{"tag": "plain_text", "content": "审批已处理"},
-				"template": "green",
+	// Command button actions
+	openID := getOperatorOpenID(event)
+	if openID == "" {
+		return &callback.CardActionTriggerResponse{
+			Toast: &callback.Toast{Type: "danger", Content: "无法识别用户"},
+		}, nil
+	}
+
+	return f.handleCommandCardAction(action, openID, event)
+}
+
+// getOperatorOpenID extracts the operator's open_id from a card action event.
+func getOperatorOpenID(event *callback.CardActionTriggerEvent) string {
+	if event.Event == nil || event.Event.Operator == nil {
+		log.Printf("[Feishu] getOperatorOpenID: event.Event=%v, Operator=%v", event.Event != nil, event.Event != nil && event.Event.Operator != nil)
+		return ""
+	}
+	op := event.Event.Operator
+	log.Printf("[Feishu] getOperatorOpenID: OpenID=%q, UserID=%v, TenantKey=%v", op.OpenID, op.UserID, op.TenantKey)
+	if op.OpenID != "" {
+		return op.OpenID
+	}
+	// Fallback: UserID is an internal user_id, not open_id, but better than nothing
+	if op.UserID != nil && *op.UserID != "" {
+		log.Printf("[Feishu] getOperatorOpenID: falling back to UserID=%q", *op.UserID)
+		return *op.UserID
+	}
+	return ""
+}
+
+// handleCommandCardAction processes command button clicks from interactive cards.
+func (f *FeishuBot) handleCommandCardAction(action, openID string, event *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error) {
+	var result commandResult
+
+	switch action {
+	case "switch":
+		sessionID, _ := event.Event.Action.Value["session_id"].(string)
+		if sessionID == "" {
+			return &callback.CardActionTriggerResponse{
+				Toast: &callback.Toast{Type: "danger", Content: "缺少会话ID"},
+			}, nil
+		}
+		f.setActiveSession(openID, sessionID)
+		sess, err := f.config.SessMgr.GetSession(sessionID)
+		if err != nil || sess == nil {
+			return &callback.CardActionTriggerResponse{
+				Toast: &callback.Toast{Type: "danger", Content: "会话未找到"},
+			}, nil
+		}
+		result = f.buildSessionCard("已切换会话", "green", sess)
+
+	case "stop":
+		sessionID, _ := event.Event.Action.Value["session_id"].(string)
+		if sessionID == "" {
+			sessionID = f.getActiveSession(openID)
+		}
+		if sessionID == "" {
+			return &callback.CardActionTriggerResponse{
+				Toast: &callback.Toast{Type: "danger", Content: "没有活跃会话"},
+			}, nil
+		}
+		if err := f.config.SessMgr.StopSession(sessionID); err != nil {
+			return &callback.CardActionTriggerResponse{
+				Toast: &callback.Toast{Type: "danger", Content: fmt.Sprintf("停止失败: %v", err)},
+			}, nil
+		}
+		f.setActiveSession(openID, "")
+		result = commandResult{
+			Title: "会话已停止", Template: "red",
+			Content:  "会话已停止运行。",
+			Actions:  []cardAction{{Tag: "button", Text: "查看列表", Type: "default", Value: map[string]string{"action": "list"}}},
+			Fallback: "会话已停止。",
+		}
+
+	case "pause":
+		sessionID, _ := event.Event.Action.Value["session_id"].(string)
+		if sessionID == "" {
+			sessionID = f.getActiveSession(openID)
+		}
+		if sessionID == "" {
+			return &callback.CardActionTriggerResponse{
+				Toast: &callback.Toast{Type: "danger", Content: "没有活跃会话"},
+			}, nil
+		}
+		if err := f.config.SessMgr.PauseSession(sessionID); err != nil {
+			return &callback.CardActionTriggerResponse{
+				Toast: &callback.Toast{Type: "danger", Content: fmt.Sprintf("暂停失败: %v", err)},
+			}, nil
+		}
+		result = commandResult{
+			Title: "会话已暂停", Template: "orange",
+			Content:  "会话已暂停，点击下方按钮恢复。",
+			Actions:  []cardAction{{Tag: "button", Text: "恢复", Type: "primary", Value: map[string]string{"action": "resume", "session_id": sessionID}}},
+			Fallback: "会话已暂停。",
+		}
+
+	case "resume":
+		sessionID, _ := event.Event.Action.Value["session_id"].(string)
+		if sessionID == "" {
+			sessionID = f.getActiveSession(openID)
+		}
+		if sessionID == "" {
+			return &callback.CardActionTriggerResponse{
+				Toast: &callback.Toast{Type: "danger", Content: "没有活跃会话"},
+			}, nil
+		}
+		if err := f.config.SessMgr.ResumeSession(sessionID); err != nil {
+			return &callback.CardActionTriggerResponse{
+				Toast: &callback.Toast{Type: "danger", Content: fmt.Sprintf("恢复失败: %v", err)},
+			}, nil
+		}
+		result = commandResult{
+			Title: "会话已恢复", Template: "green",
+			Content: "会话已恢复运行。",
+			Actions: []cardAction{
+				{Tag: "button", Text: "暂停", Type: "default", Value: map[string]string{"action": "pause", "session_id": sessionID}},
+				{Tag: "button", Text: "停止", Type: "danger", Value: map[string]string{"action": "stop", "session_id": sessionID}},
 			},
-			"elements": []map[string]any{{"tag": "markdown", "content": result}},
-		}},
+			Fallback: "会话已恢复。",
+		}
+
+	case "mode":
+		mode, _ := event.Event.Action.Value["mode"].(string)
+		if mode == "" {
+			// Just show current mode
+			result = f.feishuHandleMode(openID, nil)
+		} else {
+			result = f.feishuHandleMode(openID, []string{mode})
+		}
+
+	case "list":
+		result = f.feishuHandleList(openID)
+
+	case "new_prompt":
+		result = commandResult{
+			Title: "创建新会话", Template: "blue",
+			Content:  "请输入命令创建会话：\n`/new <claude|codex> <名称> [工作目录]`",
+			Actions:  []cardAction{{Tag: "button", Text: "查看列表", Type: "default", Value: map[string]string{"action": "list"}}},
+			Fallback: "用法: /new <claude|codex> <名称> [工作目录]",
+		}
+
+	default:
+		return &callback.CardActionTriggerResponse{
+			Toast: &callback.Toast{Type: "danger", Content: "未知操作"},
+		}, nil
+	}
+
+	cardJSON := buildCommandCardJSON(result)
+	var cardData map[string]any
+	_ = json.Unmarshal([]byte(cardJSON), &cardData)
+	return &callback.CardActionTriggerResponse{
+		Toast: &callback.Toast{Type: "success", Content: result.Title},
+		Card:  &callback.Card{Type: "raw", Data: cardData},
 	}, nil
 }
 
@@ -194,11 +378,20 @@ func (f *FeishuBot) handleMessageEvent(ctx context.Context, event *larkim.P2Mess
 		return nil
 	}
 
-	reply := f.handleCommandText(openID, text)
-	if reply == "" {
+	result := f.handleCommandText(openID, text)
+	if result.Fallback == "" && result.Content == "" {
 		return nil
 	}
-	return f.replyText(ctx, feishuReplyContext{chatID: chatID, messageID: messageID, openID: openID}, reply)
+	rc := feishuReplyContext{chatID: chatID, messageID: messageID, openID: openID}
+	if f.config.EnableCard && result.Content != "" {
+		cardJSON := buildCommandCardJSON(result)
+		if _, err := f.replyCard(ctx, rc, cardJSON); err != nil {
+			log.Printf("[Feishu] command card failed, falling back to text: %v", err)
+			return f.replyText(ctx, rc, result.Fallback)
+		}
+		return nil
+	}
+	return f.replyText(ctx, rc, result.Fallback)
 }
 
 // HandleApprovalAction processes a Feishu card action callback.
@@ -441,11 +634,11 @@ func (f *FeishuBot) SendOutputSummary(sessionName string, output string) error {
 }
 
 // handleCommandText processes text commands from Feishu users.
-// It returns the reply text (empty string means no reply).
-func (f *FeishuBot) handleCommandText(openID string, text string) string {
+// It returns a commandResult for card or text rendering.
+func (f *FeishuBot) handleCommandText(openID string, text string) commandResult {
 	parts := strings.Fields(text)
 	if len(parts) == 0 {
-		return f.feishuHelpText()
+		return f.feishuHelpResult()
 	}
 
 	cmd := parts[0]
@@ -471,18 +664,18 @@ func (f *FeishuBot) handleCommandText(openID string, text string) string {
 	case "/review":
 		return f.feishuHandleReview(openID, args)
 	case "/help":
-		return f.feishuHelpText()
+		return f.feishuHelpResult()
 	default:
 		if sessID := f.getActiveSession(openID); sessID != "" {
 			err := f.config.SessMgr.SendInput(sessID, text+"\n")
 			if err != nil {
-				return fmt.Sprintf("错误: %v", err)
+				return commandResult{Fallback: fmt.Sprintf("错误: %v", err)}
 			}
 			f.markAwaitingOutput(sessID)
 			f.ensureObserved(sessID)
-			return "已发送到会话，处理中..."
+			return commandResult{Fallback: "已发送到会话，处理中..."}
 		}
-		return "未知命令。使用 /help 查看可用命令。"
+		return commandResult{Fallback: "未知命令。使用 /help 查看可用命令。"}
 	}
 }
 
@@ -553,7 +746,7 @@ func (f *FeishuBot) ensureObserved(sessionID string) {
 		return
 	}
 
-	ch, unsubscribe, err := f.config.SessMgr.SubscribeRuntimeEvents(sessionID, 32)
+	ch, unsubscribe, err := f.config.SessMgr.SubscribeRuntimeEvents(sessionID, 128)
 	if err != nil {
 		return
 	}
@@ -589,8 +782,15 @@ func (f *FeishuBot) observeRuntime(ctx context.Context, sessionID string, events
 			log.Printf("[Feishu] runtime event session=%s turn=%d type=%s mode=%s done=%t", sessionID, snap.turnID, evt.Type, snap.mode, done)
 			if snap.mode == feishuReplyModeCard {
 				if err := f.sendOrUpdateProgressCard(context.Background(), sessionID, snap.turnID, done); err != nil {
-					log.Printf("[Feishu] progress card update failed: %v", err)
+					log.Printf("[Feishu] progress card update failed: %v, falling back to text mode", err)
 					f.setProgressMode(sessionID, snap.turnID, feishuReplyModeText)
+					// Flush accumulated items as text so no data is lost.
+					for _, it := range snap.acc.items {
+						msg := renderProgressItemAsText(it)
+						if msg != "" {
+							_ = f.sendOutputToSessionUsers(sessionID, msg)
+						}
+					}
 					if msg := renderRuntimeEventForIM(evt); msg != "" && evt.Type != runtimepkg.EventAssistantText {
 						_ = f.sendOutputToSessionUsers(sessionID, msg)
 					}
@@ -651,7 +851,11 @@ func (f *FeishuBot) patchCard(ctx context.Context, messageID string, cardJSON st
 func (f *FeishuBot) sendFinalReply(sessionID string, turnID uint64) error {
 	rc, finalText, ok := f.finalizeProgressTurn(sessionID, turnID)
 	if !ok {
+		log.Printf("[Feishu] sendFinalReply: no progress state found session=%s turn=%d", sessionID, turnID)
 		return nil
+	}
+	if strings.TrimSpace(strings.TrimPrefix(finalText, "【本轮已结束，可直接回复继续】\n")) == "" {
+		log.Printf("[Feishu] sendFinalReply: final text is empty session=%s turn=%d", sessionID, turnID)
 	}
 	if err := f.sendFinalCardToReplyContext(rc, finalText); err == nil {
 		return nil
@@ -783,81 +987,268 @@ func splitFinalText(text string) []string {
 	return splitTextForLimit(text, feishuMessageLimit)
 }
 
+// buildSessionCard creates a commandResult card for a session with action buttons.
+func (f *FeishuBot) buildSessionCard(title, template string, sess *core.Session) commandResult {
+	content := fmt.Sprintf("**名称**: %s\n**引擎**: %s\n**状态**: %s\n**工作目录**: %s",
+		sess.Name, sess.AgentType, sess.Status, sess.Workspace)
+	fallback := fmt.Sprintf("%s: '%s' [%s] (%s)", title, sess.Name, sess.AgentType, truncateID(sess.ID))
+	return commandResult{
+		Title: title, Template: template,
+		Content: content,
+		Actions: []cardAction{
+			{Tag: "button", Text: "暂停", Type: "default", Value: map[string]string{"action": "pause", "session_id": sess.ID}},
+			{Tag: "button", Text: "停止", Type: "danger", Value: map[string]string{"action": "stop", "session_id": sess.ID}},
+		},
+		Fallback: fallback,
+	}
+}
+
+// buildModeCard creates a commandResult card for the approval mode view with mode-switch buttons.
+func (f *FeishuBot) buildModeCard(agentType, currentMode string) commandResult {
+	modeNames := []string{"strict", "moderate", "permissive"}
+	actions := make([]cardAction, 0, 3)
+	for _, m := range modeNames {
+		btnType := "default"
+		if m == currentMode {
+			btnType = "primary"
+		}
+		actions = append(actions, cardAction{
+			Tag: "button", Text: m, Type: btnType,
+			Value: map[string]string{"action": "mode", "mode": m},
+		})
+	}
+	return commandResult{
+		Title: "审批模式", Template: "blue",
+		Content:  fmt.Sprintf("**引擎**: %s\n**当前模式**: `%s`", agentType, currentMode),
+		Actions:  actions,
+		Fallback: fmt.Sprintf("引擎: %s | 审批模式: %s", agentType, currentMode),
+	}
+}
+
 func renderRuntimeEventForIM(evt runtimepkg.Event) string {
 	switch evt.Type {
 	case runtimepkg.EventAssistantText:
 		return evt.Text
 	case runtimepkg.EventAssistantThinking:
-		if evt.Text == "" {
-			return ""
-		}
-		return "思考中: " + strings.TrimSpace(evt.Text)
+		return "💭 思考中..."
 	case runtimepkg.EventToolUse:
+		name := evt.ToolName
+		if name == "" {
+			name = "工具"
+		}
 		if evt.ToolInput == "" {
-			return fmt.Sprintf("调用工具: %s", evt.ToolName)
+			return fmt.Sprintf("🔧 调用 %s", name)
 		}
-		return fmt.Sprintf("调用工具 %s:\n%s", evt.ToolName, strings.TrimSpace(evt.ToolInput))
+		// Show a one-line preview of the input.
+		input := strings.TrimSpace(evt.ToolInput)
+		firstLine := input
+		if idx := strings.Index(input, "\n"); idx >= 0 {
+			firstLine = input[:idx]
+		}
+		if len([]rune(firstLine)) > 80 {
+			firstLine = string([]rune(firstLine)[:77]) + "..."
+		}
+		return fmt.Sprintf("🔧 调用 %s: %s", name, firstLine)
 	case runtimepkg.EventToolResult:
-		if evt.ToolResult == "" {
-			return ""
+		name := evt.ToolName
+		if name == "" {
+			name = "工具"
 		}
-		return fmt.Sprintf("工具结果 %s:\n%s", evt.ToolName, strings.TrimSpace(evt.ToolResult))
+		result := strings.TrimSpace(evt.ToolResult)
+		runeCount := len([]rune(result))
+		if runeCount == 0 {
+			return fmt.Sprintf("🧾 %s: 完成", name)
+		}
+		// For short results, show inline; for long ones, just show summary.
+		if runeCount <= 200 {
+			return fmt.Sprintf("🧾 %s: %s", name, result)
+		}
+		// Show first 2 lines as preview + total length.
+		lines := strings.SplitN(result, "\n", 3)
+		preview := lines[0]
+		if len(lines) > 1 && len([]rune(preview))+len([]rune(lines[1])) < 120 {
+			preview += "\n" + lines[1]
+		}
+		if len([]rune(preview)) > 120 {
+			preview = string([]rune(preview)[:117]) + "..."
+		}
+		return fmt.Sprintf("🧾 %s:\n%s\n... (共 %d 字)", name, preview, runeCount)
 	case runtimepkg.EventSessionError:
 		if evt.Err != nil {
-			return "会话错误: " + evt.Err.Error()
+			return "❌ 会话错误: " + evt.Err.Error()
 		}
-		return "会话错误"
+		return "❌ 会话错误"
 	default:
 		return ""
 	}
 }
 
-func (f *FeishuBot) feishuHandleNew(openID string, args []string) string {
+// renderProgressItemAsText renders a progressItem as a short plain-text line,
+// used when the card mode fails and we fall back to text output.
+func renderProgressItemAsText(item progressItem) string {
+	switch item.Kind {
+	case progressThinking:
+		if item.Text == "" {
+			return ""
+		}
+		return "💭 思考中"
+	case progressToolUse:
+		name := item.ToolName
+		if name == "" {
+			name = "工具"
+		}
+		return fmt.Sprintf("🔧 调用 %s", name)
+	case progressToolResult:
+		name := item.ToolName
+		if name == "" {
+			name = "工具"
+		}
+		meta := ""
+		if item.Success != nil {
+			if *item.Success {
+				meta = " 成功"
+			} else {
+				meta = " 失败"
+			}
+		}
+		runeCount := len([]rune(item.Text))
+		if runeCount > 0 {
+			meta += fmt.Sprintf(" (%d字)", runeCount)
+		}
+		return fmt.Sprintf("🧾 结果 %s%s", name, meta)
+	case progressError:
+		return "❌ " + item.Text
+	default:
+		return ""
+	}
+}
+
+// isPathLike returns true if s looks like a filesystem path rather than a plain name.
+func isPathLike(s string) bool {
+	return strings.HasPrefix(s, "/") || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "~") || strings.HasPrefix(s, "../")
+}
+
+// pathBase extracts the last directory component from a path for use as a session name.
+func pathBase(p string) string {
+	p = strings.TrimRight(p, "/")
+	base := filepath.Base(p)
+	if base == "." || base == "/" || base == "" {
+		return "session"
+	}
+	return base
+}
+
+func (f *FeishuBot) feishuHandleNew(openID string, args []string) commandResult {
 	if len(args) < 2 {
-		return "用法: /new <claude|codex> <名称> [工作目录]"
+		return commandResult{
+			Title: "用法提示", Template: "blue",
+			Content:  "用法: `/new <claude|codex> <名称> [工作目录]`",
+			Fallback: "用法: /new <claude|codex> <名称> [工作目录]",
+		}
 	}
 
 	agentType := core.AgentType(args[0])
 	if agentType != core.AgentClaude && agentType != core.AgentCodex {
-		return "引擎类型必须是 'claude' 或 'codex'"
+		return commandResult{
+			Title: "参数错误", Template: "red",
+			Content:  "引擎类型必须是 `claude` 或 `codex`",
+			Fallback: "引擎类型必须是 'claude' 或 'codex'",
+		}
 	}
 
 	name := args[1]
-	workspace := "~/projects/" + name
-	if len(args) > 2 {
-		workspace = args[2]
+	workspace := ""
+
+	// If the second arg looks like a path, treat it as workspace and derive name from it
+	if isPathLike(name) {
+		workspace = name
+		name = pathBase(workspace)
+	} else {
+		workspace = "~/projects/" + name
+		if len(args) > 2 {
+			workspace = args[2]
+		}
 	}
 
 	sess, err := f.config.SessMgr.CreateSession(name, agentType, workspace)
 	if err != nil {
-		return fmt.Sprintf("创建会话失败: %v", err)
+		return commandResult{
+			Title: "创建失败", Template: "red",
+			Content:  fmt.Sprintf("创建会话失败: %v", err),
+			Fallback: fmt.Sprintf("创建会话失败: %v", err),
+		}
 	}
 
 	f.setActiveSession(openID, sess.ID)
-	return fmt.Sprintf("已创建会话 '%s' (%s) 在 %s\n会话ID: %s", name, agentType, workspace, sess.ID)
+	content := fmt.Sprintf("**名称**: %s\n**引擎**: %s\n**工作目录**: %s\n**会话ID**: `%s`", name, agentType, workspace, truncateID(sess.ID))
+	fallback := fmt.Sprintf("已创建会话 '%s' (%s) 在 %s\n会话ID: %s", name, agentType, workspace, sess.ID)
+	return commandResult{
+		Title: "会话已创建", Template: "green",
+		Content: content,
+		Actions: []cardAction{
+			{Tag: "button", Text: "查看列表", Type: "default", Value: map[string]string{"action": "list"}},
+		},
+		Fallback: fallback,
+	}
 }
 
-func (f *FeishuBot) feishuHandleList(openID string) string {
+func (f *FeishuBot) feishuHandleList(openID string) commandResult {
 	sessions := f.config.SessMgr.ListSessions()
 	if len(sessions) == 0 {
-		return "没有活跃的会话。"
+		return commandResult{
+			Title: "无活跃会话", Template: "blue",
+			Content:  "当前没有任何活跃会话，点击下方按钮创建。",
+			Actions:  []cardAction{{Tag: "button", Text: "创建新会话", Type: "primary", Value: map[string]string{"action": "new_prompt"}}},
+			Fallback: "没有活跃的会话。",
+		}
 	}
 
 	current := f.getActiveSession(openID)
 	var sb strings.Builder
-	sb.WriteString("会话列表：\n")
+	actions := make([]cardAction, 0, 5)
 	for i, s := range sessions {
-		sb.WriteString(formatSessionListLineActive(i+1, s.ID == current, s.Name, string(s.AgentType), string(s.Status), s.Workspace, s.CreatedAt, s.ID))
-		sb.WriteString("\n")
+		marker := " "
+		if s.ID == current {
+			marker = " **\\***"
+		}
+		sb.WriteString(fmt.Sprintf("%d.%s `%s` [%s] %s | %s | %s\n",
+			i+1, marker, s.Name, s.AgentType, s.Status,
+			sessionWorkspaceLabel(s.Workspace), sessionTimeLabel(s.CreatedAt)))
+		if len(actions) < 5 {
+			actions = append(actions, cardAction{
+				Tag: "button", Text: fmt.Sprintf("切换 %s", s.Name),
+				Type: func() string {
+					if s.ID == current {
+						return "primary"
+					}
+					return "default"
+				}(),
+				Value: map[string]string{"action": "switch", "session_id": s.ID},
+			})
+		}
 	}
-	sb.WriteString("* 表示当前会话\n")
-	sb.WriteString("使用 /switch <序号|名称|会话ID前缀> 切换。")
-	return sb.String()
+	sb.WriteString("\\* = 当前会话")
+	fallback := "会话列表：\n"
+	for i, s := range sessions {
+		fallback += formatSessionListLineActive(i+1, s.ID == current, s.Name, string(s.AgentType), string(s.Status), s.Workspace, s.CreatedAt, s.ID) + "\n"
+	}
+	fallback += "* 表示当前会话\n使用 /switch <序号|名称|会话ID前缀> 切换。"
+
+	return commandResult{
+		Title: "会话列表", Template: "blue",
+		Content:  sb.String(),
+		Actions:  actions,
+		Fallback: fallback,
+	}
 }
 
-func (f *FeishuBot) feishuHandleSwitch(openID string, args []string) string {
+func (f *FeishuBot) feishuHandleSwitch(openID string, args []string) commandResult {
 	if len(args) < 1 {
-		return "用法: /switch <序号|名称|会话ID前缀>"
+		return commandResult{
+			Title: "用法提示", Template: "blue",
+			Content:  "用法: `/switch <序号|名称|会话ID前缀>`",
+			Fallback: "用法: /switch <序号|名称|会话ID前缀>",
+		}
 	}
 
 	sessions := f.config.SessMgr.ListSessions()
@@ -866,143 +1257,281 @@ func (f *FeishuBot) feishuHandleSwitch(openID string, args []string) string {
 		if idx >= 1 && idx <= len(sessions) {
 			s := sessions[idx-1]
 			f.setActiveSession(openID, s.ID)
-			return fmt.Sprintf("已切换到会话 #%d: '%s' [%s] (%s)", idx, s.Name, s.AgentType, truncateID(s.ID))
+			return f.buildSessionCard("已切换会话", "green", s)
 		}
-		return "序号超出范围。先用 /list 查看可选会话。"
+		return commandResult{
+			Title: "切换失败", Template: "red",
+			Content:  "序号超出范围。先用 /list 查看可选会话。",
+			Actions:  []cardAction{{Tag: "button", Text: "查看列表", Type: "default", Value: map[string]string{"action": "list"}}},
+			Fallback: "序号超出范围。先用 /list 查看可选会话。",
+		}
 	}
 	matches := findSessionsByNameOrPrefix(target, sessions)
 	if len(matches) == 1 {
 		s := matches[0]
 		f.setActiveSession(openID, s.ID)
-		return fmt.Sprintf("已切换到会话 '%s' [%s] (%s)", s.Name, s.AgentType, truncateID(s.ID))
+		return f.buildSessionCard("已切换会话", "green", s)
 	}
 	if len(matches) > 1 {
 		var sb strings.Builder
 		sb.WriteString("匹配到多个会话，请用序号切换：\n")
 		current := f.getActiveSession(openID)
+		fallback := "匹配到多个会话，请用序号切换：\n"
 		for i, s := range sessions {
 			for _, m := range matches {
 				if s.ID == m.ID {
-					sb.WriteString(formatSessionListLineActive(i+1, s.ID == current, s.Name, string(s.AgentType), string(s.Status), s.Workspace, s.CreatedAt, s.ID))
-					sb.WriteString("\n")
+					sb.WriteString(fmt.Sprintf("%d. `%s` [%s]\n", i+1, s.Name, s.AgentType))
+					fallback += formatSessionListLineActive(i+1, s.ID == current, s.Name, string(s.AgentType), string(s.Status), s.Workspace, s.CreatedAt, s.ID) + "\n"
 				}
 			}
 		}
-		return strings.TrimSpace(sb.String())
+		return commandResult{
+			Title: "多个匹配", Template: "orange",
+			Content:  sb.String(),
+			Fallback: strings.TrimSpace(fallback),
+		}
 	}
-	return "未找到会话。先用 /list 查看可选会话。"
+	return commandResult{
+		Title: "未找到", Template: "red",
+		Content:  "未找到会话。先用 /list 查看可选会话。",
+		Actions:  []cardAction{{Tag: "button", Text: "查看列表", Type: "default", Value: map[string]string{"action": "list"}}},
+		Fallback: "未找到会话。先用 /list 查看可选会话。",
+	}
 }
 
-func (f *FeishuBot) feishuHandleStop(openID string) string {
+func (f *FeishuBot) feishuHandleStop(openID string) commandResult {
 	sessID := f.getActiveSession(openID)
 	if sessID == "" {
-		return "没有活跃会话。请先使用 /switch 切换。"
+		return commandResult{
+			Title: "无活跃会话", Template: "orange",
+			Content:  "请先使用 /switch 切换到一个会话。",
+			Actions:  []cardAction{{Tag: "button", Text: "查看列表", Type: "default", Value: map[string]string{"action": "list"}}},
+			Fallback: "没有活跃会话。请先使用 /switch 切换。",
+		}
 	}
+	sess, _ := f.config.SessMgr.GetSession(sessID)
 	if err := f.config.SessMgr.StopSession(sessID); err != nil {
-		return fmt.Sprintf("错误: %v", err)
+		return commandResult{
+			Title: "停止失败", Template: "red",
+			Content:  fmt.Sprintf("错误: %v", err),
+			Fallback: fmt.Sprintf("错误: %v", err),
+		}
 	}
 	f.setActiveSession(openID, "")
-	return "会话已停止。"
+	name := truncateID(sessID)
+	if sess != nil {
+		name = sess.Name
+	}
+	return commandResult{
+		Title: "会话已停止", Template: "red",
+		Content:  fmt.Sprintf("会话 `%s` 已停止运行。", name),
+		Actions:  []cardAction{{Tag: "button", Text: "查看列表", Type: "default", Value: map[string]string{"action": "list"}}},
+		Fallback: "会话已停止。",
+	}
 }
 
-func (f *FeishuBot) feishuHandlePause(openID string) string {
+func (f *FeishuBot) feishuHandlePause(openID string) commandResult {
 	sessID := f.getActiveSession(openID)
 	if sessID == "" {
-		return "没有活跃会话。请先使用 /switch 切换。"
+		return commandResult{
+			Title: "无活跃会话", Template: "orange",
+			Content:  "请先使用 /switch 切换到一个会话。",
+			Actions:  []cardAction{{Tag: "button", Text: "查看列表", Type: "default", Value: map[string]string{"action": "list"}}},
+			Fallback: "没有活跃会话。请先使用 /switch 切换。",
+		}
 	}
 	if err := f.config.SessMgr.PauseSession(sessID); err != nil {
-		return fmt.Sprintf("错误: %v", err)
+		return commandResult{
+			Title: "暂停失败", Template: "red",
+			Content:  fmt.Sprintf("错误: %v", err),
+			Fallback: fmt.Sprintf("错误: %v", err),
+		}
 	}
-	return "会话已暂停。"
+	return commandResult{
+		Title: "会话已暂停", Template: "orange",
+		Content:  fmt.Sprintf("会话已暂停，点击下方按钮恢复。"),
+		Actions:  []cardAction{{Tag: "button", Text: "恢复", Type: "primary", Value: map[string]string{"action": "resume", "session_id": sessID}}},
+		Fallback: "会话已暂停。",
+	}
 }
 
-func (f *FeishuBot) feishuHandleResume(openID string) string {
+func (f *FeishuBot) feishuHandleResume(openID string) commandResult {
 	sessID := f.getActiveSession(openID)
 	if sessID == "" {
-		return "没有活跃会话。请先使用 /switch 切换。"
+		return commandResult{
+			Title: "无活跃会话", Template: "orange",
+			Content:  "请先使用 /switch 切换到一个会话。",
+			Actions:  []cardAction{{Tag: "button", Text: "查看列表", Type: "default", Value: map[string]string{"action": "list"}}},
+			Fallback: "没有活跃会话。请先使用 /switch 切换。",
+		}
 	}
 	if err := f.config.SessMgr.ResumeSession(sessID); err != nil {
-		return fmt.Sprintf("错误: %v", err)
+		return commandResult{
+			Title: "恢复失败", Template: "red",
+			Content:  fmt.Sprintf("错误: %v", err),
+			Fallback: fmt.Sprintf("错误: %v", err),
+		}
 	}
-	return "会话已恢复。"
+	return commandResult{
+		Title: "会话已恢复", Template: "green",
+		Content:  "会话已恢复运行。",
+		Actions: []cardAction{
+			{Tag: "button", Text: "暂停", Type: "default", Value: map[string]string{"action": "pause", "session_id": sessID}},
+			{Tag: "button", Text: "停止", Type: "danger", Value: map[string]string{"action": "stop", "session_id": sessID}},
+		},
+		Fallback: "会话已恢复。",
+	}
 }
 
-func (f *FeishuBot) feishuHandleDir(openID string) string {
+func (f *FeishuBot) feishuHandleDir(openID string) commandResult {
 	sessID := f.getActiveSession(openID)
 	if sessID == "" {
-		return "没有活跃会话。请先使用 /switch 切换。"
+		return commandResult{
+			Title: "无活跃会话", Template: "orange",
+			Content:  "请先使用 /switch 切换到一个会话。",
+			Actions:  []cardAction{{Tag: "button", Text: "查看列表", Type: "default", Value: map[string]string{"action": "list"}}},
+			Fallback: "没有活跃会话。请先使用 /switch 切换。",
+		}
 	}
 	sess, err := f.config.SessMgr.GetSession(sessID)
 	if err != nil {
-		return fmt.Sprintf("错误: %v", err)
+		return commandResult{
+			Title: "查询失败", Template: "red",
+			Content:  fmt.Sprintf("错误: %v", err),
+			Fallback: fmt.Sprintf("错误: %v", err),
+		}
 	}
-	return fmt.Sprintf("工作目录: %s", sess.Workspace)
+	return commandResult{
+		Title: "工作目录", Template: "turquoise",
+		Content:  fmt.Sprintf("`%s`", sess.Workspace),
+		Actions:  []cardAction{{Tag: "button", Text: "查看模式", Type: "default", Value: map[string]string{"action": "mode"}}},
+		Fallback: fmt.Sprintf("工作目录: %s", sess.Workspace),
+	}
 }
 
-func (f *FeishuBot) feishuHandleMode(openID string, args []string) string {
+func (f *FeishuBot) feishuHandleMode(openID string, args []string) commandResult {
 	sessID := f.getActiveSession(openID)
 	if sessID == "" {
-		return "没有活跃会话。请先使用 /switch 切换。"
+		return commandResult{
+			Title: "无活跃会话", Template: "orange",
+			Content:  "请先使用 /switch 切换到一个会话。",
+			Actions:  []cardAction{{Tag: "button", Text: "查看列表", Type: "default", Value: map[string]string{"action": "list"}}},
+			Fallback: "没有活跃会话。请先使用 /switch 切换。",
+		}
 	}
 	sess, _ := f.config.SessMgr.GetSession(sessID)
 	if sess == nil {
-		return "会话未找到。"
+		return commandResult{
+			Title: "错误", Template: "red",
+			Content:  "会话未找到。",
+			Fallback: "会话未找到。",
+		}
 	}
 	if len(args) > 0 {
 		mode := args[0]
 		if mode != "strict" && mode != "moderate" && mode != "permissive" {
-			return "无效模式。请使用: strict、moderate 或 permissive"
+			return commandResult{
+				Title: "无效模式", Template: "red",
+				Content:  "请使用: `strict`、`moderate` 或 `permissive`",
+				Fallback: "无效模式。请使用: strict、moderate 或 permissive",
+			}
 		}
 		if err := f.config.SessMgr.SetApprovalMode(sessID, mode); err != nil {
-			return fmt.Sprintf("错误: %v", err)
+			return commandResult{
+				Title: "设置失败", Template: "red",
+				Content:  fmt.Sprintf("错误: %v", err),
+				Fallback: fmt.Sprintf("错误: %v", err),
+			}
 		}
-		return fmt.Sprintf("审批模式已设为: %s (引擎: %s)", mode, sess.AgentType)
+		currentMode := mode
+		return f.buildModeCard(string(sess.AgentType), currentMode)
 	}
 	currentMode := sess.ApprovalMode
 	if currentMode == "" {
-		currentMode = "moderate (默认)"
+		currentMode = "moderate"
 	}
-	return fmt.Sprintf("引擎: %s | 审批模式: %s", sess.AgentType, currentMode)
+	return f.buildModeCard(string(sess.AgentType), currentMode)
 }
 
-func (f *FeishuBot) feishuHandleReview(openID string, args []string) string {
+func (f *FeishuBot) feishuHandleReview(openID string, args []string) commandResult {
 	sessID := f.getActiveSession(openID)
 	if sessID == "" {
-		return "没有活跃会话。请先使用 /switch 切换。"
+		return commandResult{
+			Title: "无活跃会话", Template: "orange",
+			Content:  "请先使用 /switch 切换到一个会话。",
+			Actions:  []cardAction{{Tag: "button", Text: "查看列表", Type: "default", Value: map[string]string{"action": "list"}}},
+			Fallback: "没有活跃会话。请先使用 /switch 切换。",
+		}
 	}
 
 	var agentType core.AgentType
 	if len(args) > 0 {
 		agentType = core.AgentType(args[0])
 		if agentType != core.AgentClaude && agentType != core.AgentCodex {
-			return "审查引擎必须是 'claude' 或 'codex'。留空则自动选择。"
+			return commandResult{
+				Title: "参数错误", Template: "red",
+				Content:  "审查引擎必须是 `claude` 或 `codex`。留空则自动选择。",
+				Fallback: "审查引擎必须是 'claude' 或 'codex'。留空则自动选择。",
+			}
 		}
 	}
 
 	output, err := f.config.SessMgr.ReviewCode(sessID, agentType)
 	if err != nil {
-		return fmt.Sprintf("代码审查失败: %v", err)
+		return commandResult{
+			Title: "审查失败", Template: "red",
+			Content:  fmt.Sprintf("代码审查失败: %v", err),
+			Fallback: fmt.Sprintf("代码审查失败: %v", err),
+		}
 	}
+	cardContent := output
+	fallbackContent := output
 	if len(output) > 2000 {
-		output = output[:2000] + "\n... (审查已截断)"
+		cardContent = output[:2000] + "\n... (审查已截断)"
+		fallbackContent = output[:2000] + "\n... (审查已截断)"
 	}
-	return fmt.Sprintf("代码审查结果:\n%s", output)
+	return commandResult{
+		Title: "代码审查结果", Template: "blue",
+		Content:  cardContent,
+		Fallback: fmt.Sprintf("代码审查结果:\n%s", fallbackContent),
+	}
 }
 
-func (f *FeishuBot) feishuHelpText() string {
-	return `rhcode - 托管式远程编程
+func (f *FeishuBot) feishuHelpResult() commandResult {
+	content := "| 命令 | 说明 |\n|------|------|\n" +
+		"| `/new <claude|codex> <名称> [目录]` | 创建新会话 |\n" +
+		"| `/list` | 列出会话 |\n" +
+		"| `/switch <序号|ID前缀>` | 切换活跃会话 |\n" +
+		"| `/pause` | 暂停活跃会话 |\n" +
+		"| `/resume` | 恢复活跃会话 |\n" +
+		"| `/stop` | 停止活跃会话 |\n" +
+		"| `/dir` | 显示工作目录 |\n" +
+		"| `/mode [strict|moderate|permissive]` | 显示/设置审批模式 |\n" +
+		"| `/review [claude|codex]` | 用另一引擎进行代码审查 |\n" +
+		"| `/help` | 显示帮助 |\n\n" +
+		"其他文本将作为输入发送到活跃会话。"
 
-命令:
-  /new <claude|codex> <名称> [目录]  创建新会话
-  /list                              列出会话
-  /switch <序号|ID前缀>              切换活跃会话
-  /pause                             暂停活跃会话
-  /resume                            恢复活跃会话
-  /stop                              停止活跃会话
-  /dir                               显示工作目录
-  /mode [strict|moderate|permissive] 显示/设置审批模式
-  /review [claude|codex]             用另一引擎进行代码审查
-  /help                              显示帮助
+	fallback := "rhcode - 托管式远程编程\n\n" +
+		"命令:\n" +
+		"  /new <claude|codex> <名称> [目录]  创建新会话\n" +
+		"  /list                              列出会话\n" +
+		"  /switch <序号|ID前缀>              切换活跃会话\n" +
+		"  /pause                             暂停活跃会话\n" +
+		"  /resume                            恢复活跃会话\n" +
+		"  /stop                              停止活跃会话\n" +
+		"  /dir                               显示工作目录\n" +
+		"  /mode [strict|moderate|permissive] 显示/设置审批模式\n" +
+		"  /review [claude|codex]             用另一引擎进行代码审查\n" +
+		"  /help                              显示帮助\n\n" +
+		"其他文本将作为输入发送到活跃会话。"
 
-其他文本将作为输入发送到活跃会话。`
+	return commandResult{
+		Title: "rhcode 命令帮助", Template: "blue",
+		Content: content,
+		Actions: []cardAction{
+			{Tag: "button", Text: "创建新会话", Type: "primary", Value: map[string]string{"action": "new_prompt"}},
+			{Tag: "button", Text: "查看列表", Type: "default", Value: map[string]string{"action": "list"}},
+		},
+		Fallback: fallback,
+	}
 }

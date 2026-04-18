@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -81,6 +82,8 @@ func NewManager(cfg Config) *Manager {
 func (m *Manager) CreateSession(name string, agentType core.AgentType, workspace string) (*core.Session, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	workspace = expandTilde(workspace)
 
 	id := generateID()
 	now := time.Now().Unix()
@@ -643,12 +646,15 @@ func (m *Manager) publishRuntimeEvent(evt runtimepkg.Event) {
 			select {
 			case sub <- evt:
 			case <-time.After(250 * time.Millisecond):
+				log.Printf("[SessionManager] subscriber channel full, dropped event session=%s type=%s", evt.SessionID, evt.Type)
 			}
 			continue
 		}
+		// All other events use a short blocking send to avoid silent drops.
 		select {
 		case sub <- evt:
-		default:
+		case <-time.After(50 * time.Millisecond):
+			log.Printf("[SessionManager] subscriber channel full, dropped event session=%s type=%s", evt.SessionID, evt.Type)
 		}
 	}
 }
@@ -662,4 +668,19 @@ func getWorkspacePath(baseDir, name string) string {
 		return name
 	}
 	return filepath.Join(baseDir, name)
+}
+
+// expandTilde replaces a leading ~/ with the user's home directory.
+func expandTilde(path string) string {
+	if strings.HasPrefix(path, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, path[2:])
+		}
+	}
+	if path == "~" {
+		if home, err := os.UserHomeDir(); err == nil {
+			return home
+		}
+	}
+	return path
 }

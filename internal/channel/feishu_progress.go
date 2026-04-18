@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
 
 	runtimepkg "github.com/user/rhcode/internal/runtime"
@@ -115,6 +116,16 @@ func (f *FeishuBot) sendOrUpdateProgressCard(ctx context.Context, sessionID stri
 	}
 	cardJSON := buildStructuredProgressCardJSON(title, template, items, footer)
 
+	// If card content exceeds the size limit, rebuild with compact items.
+	if len(cardJSON) > feishuProgressCardLimit {
+		compact := make([]progressItem, len(items))
+		for i, it := range items {
+			compact[i] = compactProgressItem(it)
+		}
+		cardJSON = buildStructuredProgressCardJSON(title, template, compact, footer)
+		log.Printf("[Feishu] progress card too large (%d bytes), rebuilt with compact items session=%s", len(cardJSON), sessionID)
+	}
+
 	if messageID == "" {
 		if rc.messageID == "" {
 			return fmt.Errorf("feishu progress card requires reply message id")
@@ -127,6 +138,16 @@ func (f *FeishuBot) sendOrUpdateProgressCard(ctx context.Context, sessionID stri
 		return nil
 	}
 	return f.patchCard(ctx, messageID, cardJSON)
+}
+
+// compactProgressItem returns a more concise version of a progress item for
+// when the card content would exceed Feishu's size limits.
+func compactProgressItem(item progressItem) progressItem {
+	c := item
+	if len([]rune(c.Text)) > 200 {
+		c.Text = summarizeLongText(c.Text, 200)
+	}
+	return c
 }
 
 func buildStructuredProgressCardJSON(title, template string, items []progressItem, footer string) string {
@@ -175,7 +196,7 @@ func renderProgressItemElement(item progressItem) map[string]any {
 		if item.ToolName != "" {
 			title += " `" + escapeInlineCode(item.ToolName) + "`"
 		}
-		body := formatProgressText(item.Text, true)
+		body := formatProgressText(summarizeLongText(item.Text, toolInputDisplayLimit), true)
 		if body == "" {
 			body = "_无输入_"
 		}
@@ -189,7 +210,7 @@ func renderProgressItemElement(item progressItem) map[string]any {
 			title += " `" + escapeInlineCode(item.ToolName) + "`"
 		}
 		meta := progressResultMeta(item)
-		body := formatProgressText(item.Text, true)
+		body := formatProgressText(summarizeLongText(item.Text, toolResultDisplayLimit), true)
 		if body == "" {
 			body = "_无输出_"
 		}
@@ -277,4 +298,36 @@ func feishuFinalizeText(body string, failed bool) string {
 		body = "本轮处理已完成。"
 	}
 	return "【本轮已结束，可直接回复继续】\n" + body
+}
+
+// buildCommandCardJSON converts a commandResult into a Feishu interactive card JSON.
+func buildCommandCardJSON(result commandResult) string {
+	elements := []map[string]any{
+		{"tag": "markdown", "content": result.Content},
+	}
+	if len(result.Actions) > 0 {
+		buttons := make([]map[string]any, 0, len(result.Actions))
+		for _, a := range result.Actions {
+			buttons = append(buttons, map[string]any{
+				"tag":   a.Tag,
+				"text":  map[string]string{"tag": "plain_text", "content": a.Text},
+				"type":  a.Type,
+				"value": a.Value,
+			})
+		}
+		elements = append(elements, map[string]any{
+			"tag":     "action",
+			"actions": buttons,
+		})
+	}
+	card := map[string]any{
+		"config": map[string]any{"wide_screen_mode": true},
+		"header": map[string]any{
+			"title":    map[string]string{"tag": "plain_text", "content": result.Title},
+			"template": result.Template,
+		},
+		"elements": elements,
+	}
+	b, _ := json.Marshal(card)
+	return string(b)
 }

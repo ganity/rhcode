@@ -67,11 +67,9 @@ func (a *turnAccumulator) finalOutput() string {
 func progressItemFromEvent(evt runtimepkg.Event) (progressItem, bool) {
 	switch evt.Type {
 	case runtimepkg.EventAssistantText:
-		text := strings.TrimSpace(evt.Text)
-		if text == "" {
-			return progressItem{}, false
-		}
-		return progressItem{Kind: progressInfo, Text: text}, true
+		// Assistant text is NOT shown in the progress card — it can be very long
+		// and is delivered separately in the final reply card.
+		return progressItem{}, false
 	case runtimepkg.EventAssistantThinking:
 		text := strings.TrimSpace(evt.Text)
 		if text == "" {

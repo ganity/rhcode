@@ -23,7 +23,7 @@ web/out/
 web/dist/
 
 # Embedded web assets (built from web/)
-internal/web/dist/
+# internal/web/dist/
 
 # IDE
 .idea/

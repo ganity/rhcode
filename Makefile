@@ -54,9 +54,11 @@ build-darwin-amd64:
 build-darwin-arm64:
 	GOOS=darwin GOARCH=arm64 CGO_ENABLED=1 go build $(LDFLAGS) -trimpath -o $(BUILD_DIR)/rhcode-darwin-arm64 ./cmd/rhcode
 
-# Build web frontend
+# Build web frontend and copy output to Go embed directory
 web-build:
 	cd web && npm install && npm run build
+	rm -rf internal/web/dist
+	cp -r web/out internal/web/dist
 
 # Build everything (backend + frontend)
 all: web-build build-release

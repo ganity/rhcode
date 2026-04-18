@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"fmt"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 const feishuMessageLimit = 1800
 const feishuCardLimit = 6000
+const feishuProgressCardLimit = 28000 // bytes: rough safety limit for progress card JSON
 
 // stripANSI removes ANSI escape sequences from a string.
 func stripANSI(s string) string {
@@ -193,4 +195,21 @@ func findSessionsByNameOrPrefix(target string, sessions []*core.Session) []*core
 		}
 	}
 	return matches
+}
+
+const toolResultDisplayLimit = 500   // runes shown for tool results in progress
+const toolInputDisplayLimit = 500    // runes shown for tool input in progress
+
+// summarizeLongText truncates text to maxRunes and appends a summary suffix
+// indicating the original length. If text fits within maxRunes, it is returned as-is.
+func summarizeLongText(text string, maxRunes int) string {
+	runes := []rune(text)
+	if len(runes) <= maxRunes {
+		return text
+	}
+	shown := maxRunes - 30 // reserve space for suffix
+	if shown < 50 {
+		shown = 50
+	}
+	return string(runes[:shown]) + fmt.Sprintf("\n\n... (已截断，完整内容共 %d 字)", len(runes))
 }

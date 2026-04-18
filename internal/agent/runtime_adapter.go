@@ -11,8 +11,8 @@ import (
 )
 
 // RuntimeAdapter adapts a structured runtime.Session to the legacy Agent interface.
-// It exists as a compatibility bridge while SessionManager and API/websocket paths
-// are migrated from PTY-driven agents to structured runtime sessions.
+// It bridges runtime events to the PTY dispatcher system so that WebSocket
+// subscribers (terminal I/O) receive formatted output.
 type RuntimeAdapter struct {
 	mu            sync.RWMutex
 	runtime       runtimepkg.Session
@@ -22,6 +22,7 @@ type RuntimeAdapter struct {
 	customHooks   HookScriptsConfig
 	hookEndpoint  string
 	baseCfg       BaseConfig
+	dispatcher    *pty.OutputDispatcher
 }
 
 func NewRuntimeAdapter(rt runtimepkg.Session, cfg BaseConfig) *RuntimeAdapter {
@@ -32,8 +33,49 @@ func NewRuntimeAdapter(rt runtimepkg.Session, cfg BaseConfig) *RuntimeAdapter {
 		currentStatus: core.StatusStarting,
 		hookEndpoint:  cfg.HookEndpoint,
 		baseCfg:       cfg,
+		dispatcher:    pty.NewOutputDispatcher(),
 	}
+	// Start bridging runtime events to the dispatcher
+	go a.bridgeEvents()
 	return a
+}
+
+// bridgeEvents reads structured runtime events and converts them to
+// formatted text output that gets broadcast to PTY subscribers (WebSocket).
+func (a *RuntimeAdapter) bridgeEvents() {
+	for evt := range a.runtime.Events() {
+		var output string
+		switch evt.Type {
+		case runtimepkg.EventAssistantText:
+			output = evt.Text
+		case runtimepkg.EventAssistantThinking:
+			output = "[thinking] " + evt.Text
+		case runtimepkg.EventToolUse:
+			output = fmt.Sprintf("[tool:%s] %s", evt.ToolName, evt.ToolInput)
+		case runtimepkg.EventToolResult:
+			status := ""
+			if evt.ToolSuccess != nil {
+				if *evt.ToolSuccess {
+					status = " ✓"
+				} else {
+					status = " ✗"
+				}
+			}
+			output = fmt.Sprintf("[tool-result:%s]%s %s", evt.ToolName, status, evt.ToolResult)
+		case runtimepkg.EventPermissionRequest:
+			output = fmt.Sprintf("[permission] %s", evt.PermissionText)
+		case runtimepkg.EventSessionDone:
+			output = "[session done]"
+		case runtimepkg.EventSessionError:
+			if evt.Err != nil {
+				output = fmt.Sprintf("[error] %s", evt.Err.Error())
+			}
+		}
+		if output != "" {
+			a.dispatcher.Broadcast([]byte(output + "\n"))
+		}
+	}
+	a.dispatcher.Stop()
 }
 
 func (a *RuntimeAdapter) Start(workspace string) error {
@@ -95,9 +137,13 @@ func (a *RuntimeAdapter) Resize(rows, cols uint16) error {
 	return nil
 }
 
-func (a *RuntimeAdapter) SubscribeOutput(sub *pty.Subscriber) {}
+func (a *RuntimeAdapter) SubscribeOutput(sub *pty.Subscriber) {
+	a.dispatcher.Subscribe(sub)
+}
 
-func (a *RuntimeAdapter) UnsubscribeOutput(id string) {}
+func (a *RuntimeAdapter) UnsubscribeOutput(id string) {
+	a.dispatcher.Unsubscribe(id)
+}
 
 // Ensure RuntimeAdapter satisfies Agent.
 var _ Agent = (*RuntimeAdapter)(nil)

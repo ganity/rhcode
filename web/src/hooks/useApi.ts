@@ -1,5 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 
+// ─── Types ───────────────────────────────────────────────────────────
+
 export interface Session {
   id: string;
   name: string;
@@ -79,37 +81,76 @@ export interface Task {
   completed_at?: number | null;
 }
 
+export interface Schedule {
+  id: string;
+  name: string;
+  cron_expr: string;
+  agent_type: "claude" | "codex";
+  workspace: string;
+  prompt?: string;
+  enabled: boolean;
+  created_at: number;
+}
+
+export interface AuditEntry {
+  id: number;
+  session_id: string;
+  action: string;
+  actor: string;
+  detail: string;
+  created_at: number;
+}
+
+export type RuntimeEventType =
+  | "session_created"
+  | "session_updated"
+  | "session_deleted"
+  | "approval_created"
+  | "approval_updated"
+  | "task_created"
+  | "task_updated"
+  | string;
+
+export interface GlobalEvent {
+  type: RuntimeEventType;
+  session_id?: string;
+  [key: string]: unknown;
+}
+
+export interface StructuredEvent {
+  type: string;
+  data?: unknown;
+  [key: string]: unknown;
+}
+
+// ─── Config ──────────────────────────────────────────────────────────
+
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080";
 
-// Get auth token from URL query param or localStorage
+// ─── Auth helpers ────────────────────────────────────────────────────
+
 export function getAuthToken(): string {
   if (typeof window === "undefined") return "";
-  // Check URL query param first
   const params = new URLSearchParams(window.location.search);
   const token = params.get("token");
   if (token) {
     localStorage.setItem("rhcode_token", token);
-    // Clean URL to avoid leaking token in address bar
     window.history.replaceState({}, "", window.location.pathname);
     return token;
   }
-  // Fall back to localStorage
   return localStorage.getItem("rhcode_token") || "";
 }
 
-// Save auth token
 export function setAuthToken(token: string): void {
   if (typeof window === "undefined") return;
   localStorage.setItem("rhcode_token", token);
 }
 
-// Remove auth token (logout)
 export function clearAuthToken(): void {
   if (typeof window === "undefined") return;
   localStorage.removeItem("rhcode_token");
 }
 
-// Check if the current token is valid by making a lightweight API call
 export async function checkAuth(): Promise<boolean> {
   const token = getAuthToken();
   if (!token) return false;
@@ -121,7 +162,10 @@ export async function checkAuth(): Promise<boolean> {
   }
 }
 
-// Fetch wrapper with auth token
+// ─── Fetch with auth + 401 auto-redirect ────────────────────────────
+
+let authRedirecting = false;
+
 function authFetch(url: string, init?: RequestInit): Promise<Response> {
   const token = getAuthToken();
   const headers: Record<string, string> = {
@@ -130,10 +174,24 @@ function authFetch(url: string, init?: RequestInit): Promise<Response> {
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
   }
-  return fetch(url, { ...init, headers });
+  return fetch(url, { ...init, headers }).then((res) => {
+    if (res.status === 401 && !authRedirecting) {
+      authRedirecting = true;
+      clearAuthToken();
+      if (typeof window !== "undefined") {
+        const current = window.location.pathname;
+        if (current !== "/login") {
+          window.location.href = `/login?next=${encodeURIComponent(current)}`;
+        }
+      }
+      setTimeout(() => { authRedirecting = false; }, 2000);
+    }
+    return res;
+  });
 }
 
-// Build WebSocket URL with auth token
+// ─── WebSocket URL builder ───────────────────────────────────────────
+
 function wsUrlWithAuth(path: string): string {
   const wsBase = API_BASE.replace(/^http/, "ws");
   const token = getAuthToken();
@@ -142,6 +200,83 @@ function wsUrlWithAuth(path: string): string {
     ? `${wsBase}${path}${separator}token=${encodeURIComponent(token)}`
     : `${wsBase}${path}`;
 }
+
+// ─── Global event stream (singleton) ─────────────────────────────────
+
+type GlobalEventHandler = (event: GlobalEvent) => void;
+
+const globalEventListeners = new Set<GlobalEventHandler>();
+let globalWs: WebSocket | null = null;
+let globalWsBackoff = 1000;
+let globalWsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let globalWsRefCount = 0;
+
+function connectGlobalEvents() {
+  if (globalWs && globalWs.readyState === WebSocket.OPEN) return;
+
+  const ws = new WebSocket(wsUrlWithAuth("/ws/events"));
+
+  ws.onmessage = (e) => {
+    try {
+      const evt: GlobalEvent = JSON.parse(e.data);
+      for (const handler of globalEventListeners) {
+        handler(evt);
+      }
+    } catch {}
+  };
+
+  ws.onopen = () => {
+    globalWsBackoff = 1000;
+  };
+
+  ws.onclose = () => {
+    if (globalWsRefCount <= 0) return;
+    const delay = globalWsBackoff;
+    globalWsBackoff = Math.min(globalWsBackoff * 2, 30000);
+    globalWsReconnectTimer = setTimeout(connectGlobalEvents, delay);
+  };
+
+  globalWs = ws;
+}
+
+function subscribeGlobalEvents(handler: GlobalEventHandler) {
+  globalEventListeners.add(handler);
+  globalWsRefCount++;
+  if (!globalWs || globalWs.readyState !== WebSocket.OPEN) {
+    connectGlobalEvents();
+  }
+  return () => {
+    globalEventListeners.delete(handler);
+    globalWsRefCount--;
+    if (globalWsRefCount <= 0) {
+      globalWsRefCount = 0;
+      if (globalWsReconnectTimer) {
+        clearTimeout(globalWsReconnectTimer);
+        globalWsReconnectTimer = null;
+      }
+      globalWs?.close();
+      globalWs = null;
+    }
+  };
+}
+
+/**
+ * Subscribe to the global event stream `/ws/events`.
+ * Singleton connection shared across all hook consumers.
+ * Replaces polling with event-driven refresh.
+ */
+export function useGlobalEvents(handler: GlobalEventHandler) {
+  const handlerRef = useRef(handler);
+  handlerRef.current = handler;
+
+  useEffect(() => {
+    const stableHandler: GlobalEventHandler = (e) => handlerRef.current(e);
+    const unsub = subscribeGlobalEvents(stableHandler);
+    return unsub;
+  }, []);
+}
+
+// ─── Sessions ────────────────────────────────────────────────────────
 
 export function useSessions() {
   const [sessions, setSessions] = useState<Session[]>([]);
@@ -163,9 +298,13 @@ export function useSessions() {
 
   useEffect(() => {
     fetchSessions();
-    const interval = setInterval(fetchSessions, 5000);
-    return () => clearInterval(interval);
   }, [fetchSessions]);
+
+  useGlobalEvents((evt) => {
+    if (evt.type.startsWith("session_")) {
+      fetchSessions();
+    }
+  });
 
   const createSession = useCallback(
     async (name: string, agentType: "claude" | "codex", workspace: string) => {
@@ -207,6 +346,104 @@ export function useSessions() {
   };
 }
 
+// ─── Session Detail ──────────────────────────────────────────────────
+
+export function useSessionDetail(id: string | null) {
+  const [session, setSession] = useState<Session | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [events, setEvents] = useState<StructuredEvent[]>([]);
+
+  const fetchSession = useCallback(async () => {
+    if (!id) { setSession(null); setLoading(false); return; }
+    try {
+      const res = await authFetch(`${API_BASE}/api/sessions/${id}`);
+      if (res.ok) {
+        setSession(await res.json());
+      }
+    } catch {} finally {
+      setLoading(false);
+    }
+  }, [id]);
+
+  useEffect(() => {
+    fetchSession();
+  }, [fetchSession]);
+
+  useGlobalEvents((evt) => {
+    if (evt.type.startsWith("session_") && evt.session_id === id) {
+      fetchSession();
+    }
+  });
+
+  // Structured event stream
+  useEffect(() => {
+    if (!id) { setEvents([]); return; }
+
+    let mounted = true;
+    let ws: WebSocket | null = null;
+    let backoff = 1000;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    function connect() {
+      ws = new WebSocket(wsUrlWithAuth(`/ws/session-events/${id}`));
+      ws.onmessage = (e) => {
+        if (!mounted) return;
+        try {
+          const evt = JSON.parse(e.data);
+          setEvents((prev) => [...prev.slice(-199), evt]);
+        } catch {}
+      };
+      ws.onopen = () => { backoff = 1000; };
+      ws.onclose = () => {
+        if (!mounted) return;
+        const delay = backoff;
+        backoff = Math.min(backoff * 2, 30000);
+        reconnectTimer = setTimeout(connect, delay);
+      };
+    }
+
+    connect();
+
+    return () => {
+      mounted = false;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      ws?.close();
+    };
+  }, [id]);
+
+  const sendInput = useCallback(async (input: string) => {
+    if (!id) return;
+    await authFetch(`${API_BASE}/api/sessions/${id}/input`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ input }),
+    });
+  }, [id]);
+
+  const setMode = useCallback(async (mode: string) => {
+    if (!id) return;
+    await authFetch(`${API_BASE}/api/sessions/${id}/mode`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode }),
+    });
+    await fetchSession();
+  }, [id, fetchSession]);
+
+  const review = useCallback(async (agentType?: "claude" | "codex") => {
+    if (!id) return;
+    await authFetch(`${API_BASE}/api/sessions/${id}/review`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(agentType ? { agent_type: agentType } : {}),
+    });
+  }, [id]);
+
+  return { session, loading, events, sendInput, setMode, review, refresh: fetchSession };
+}
+
+// ─── Approvals ───────────────────────────────────────────────────────
+
 export function useApprovals() {
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
 
@@ -217,35 +454,41 @@ export function useApprovals() {
         const data = await res.json();
         setApprovals(data || []);
       }
-    } catch {
-      // Server not available
-    }
+    } catch {}
   }, []);
 
   useEffect(() => {
     fetchApprovals();
-    const interval = setInterval(fetchApprovals, 3000);
-    return () => clearInterval(interval);
   }, [fetchApprovals]);
 
-  const approve = useCallback(
-    async (id: string) => {
-      await authFetch(`${API_BASE}/api/approvals/${id}/approve`, { method: "POST" });
-      await fetchApprovals();
-    },
-    [fetchApprovals]
-  );
+  useGlobalEvents((evt) => {
+    if (evt.type.startsWith("approval_")) {
+      fetchApprovals();
+    }
+  });
 
-  const reject = useCallback(
-    async (id: string) => {
-      await authFetch(`${API_BASE}/api/approvals/${id}/reject`, { method: "POST" });
-      await fetchApprovals();
-    },
-    [fetchApprovals]
-  );
+  const approve = useCallback(async (id: string) => {
+    await authFetch(`${API_BASE}/api/approvals/${id}/approve`, { method: "POST" });
+    await fetchApprovals();
+  }, [fetchApprovals]);
+
+  const reject = useCallback(async (id: string) => {
+    await authFetch(`${API_BASE}/api/approvals/${id}/reject`, { method: "POST" });
+    await fetchApprovals();
+  }, [fetchApprovals]);
 
   return { approvals, approve, reject, refresh: fetchApprovals };
 }
+
+export function useSessionApprovals(sessionId: string | null) {
+  const { approvals, approve, reject, refresh } = useApprovals();
+  const filtered = sessionId
+    ? approvals.filter((a) => a.session_id === sessionId)
+    : approvals;
+  return { approvals: filtered, approve, reject, refresh };
+}
+
+// ─── Terminal WebSocket ──────────────────────────────────────────────
 
 export function useTerminalWS(sessionId: string | null) {
   const wsRef = useRef<WebSocket | null>(null);
@@ -256,7 +499,6 @@ export function useTerminalWS(sessionId: string | null) {
   const connect = useCallback(() => {
     if (!sessionId) return;
 
-    // Clear any pending reconnect timer
     if (reconnectTimerRef.current) {
       clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
@@ -266,12 +508,11 @@ export function useTerminalWS(sessionId: string | null) {
 
     ws.onopen = () => {
       setConnected(true);
-      backoffRef.current = 1000; // Reset backoff on successful connection
+      backoffRef.current = 1000;
     };
 
     ws.onclose = () => {
       setConnected(false);
-      // Reconnect with exponential backoff (1s → 2s → 4s → ... → 30s max)
       const delay = backoffRef.current;
       backoffRef.current = Math.min(backoffRef.current * 2, 30000);
       reconnectTimerRef.current = setTimeout(() => {
@@ -280,7 +521,7 @@ export function useTerminalWS(sessionId: string | null) {
     };
 
     ws.onerror = () => {
-      // onclose will fire after onerror, which handles reconnection
+      // onclose will fire after onerror
     };
 
     wsRef.current = ws;
@@ -313,52 +554,7 @@ export function useTerminalWS(sessionId: string | null) {
   return { connected, sendInput, resize, wsRef };
 }
 
-export function useEventStream() {
-  const [events, setEvents] = useState<any[]>([]);
-  const wsRef = useRef<WebSocket | null>(null);
-  const backoffRef = useRef(1000);
-  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    let mounted = true;
-
-    function connect() {
-      const ws = new WebSocket(wsUrlWithAuth("/ws/events"));
-
-      ws.onmessage = (e) => {
-        try {
-          const evt = JSON.parse(e.data);
-          setEvents((prev) => [...prev.slice(-99), evt]);
-        } catch {}
-      };
-
-      ws.onopen = () => {
-        backoffRef.current = 1000;
-      };
-
-      ws.onclose = () => {
-        if (!mounted) return;
-        const delay = backoffRef.current;
-        backoffRef.current = Math.min(backoffRef.current * 2, 30000);
-        reconnectTimerRef.current = setTimeout(connect, delay);
-      };
-
-      wsRef.current = ws;
-    }
-
-    connect();
-
-    return () => {
-      mounted = false;
-      if (reconnectTimerRef.current) {
-        clearTimeout(reconnectTimerRef.current);
-      }
-      wsRef.current?.close();
-    };
-  }, []);
-
-  return events;
-}
+// ─── CRUD helper ─────────────────────────────────────────────────────
 
 function useCrudList<T>(path: string) {
   const [items, setItems] = useState<T[]>([]);
@@ -383,6 +579,8 @@ function useCrudList<T>(path: string) {
   return { items, loading, refresh: fetchItems, setItems };
 }
 
+// ─── Projects ────────────────────────────────────────────────────────
+
 export function useProjects() {
   const { items, loading, refresh } = useCrudList<Project>("/api/projects");
 
@@ -398,8 +596,15 @@ export function useProjects() {
     return item as Project;
   }, [refresh]);
 
-  return { projects: items, loading, refresh, createProject };
+  const deleteProject = useCallback(async (id: string) => {
+    await authFetch(`${API_BASE}/api/projects/${id}`, { method: "DELETE" });
+    await refresh();
+  }, [refresh]);
+
+  return { projects: items, loading, refresh, createProject, deleteProject };
 }
+
+// ─── Workspaces ──────────────────────────────────────────────────────
 
 export function useWorkspaces(projectId?: string | null) {
   const path = projectId ? `/api/workspaces?project_id=${encodeURIComponent(projectId)}` : "/api/workspaces";
@@ -417,8 +622,15 @@ export function useWorkspaces(projectId?: string | null) {
     return item as Workspace;
   }, [refresh]);
 
-  return { workspaces: items, loading, refresh, createWorkspace };
+  const deleteWorkspace = useCallback(async (id: string) => {
+    await authFetch(`${API_BASE}/api/workspaces/${id}`, { method: "DELETE" });
+    await refresh();
+  }, [refresh]);
+
+  return { workspaces: items, loading, refresh, createWorkspace, deleteWorkspace };
 }
+
+// ─── Skills ──────────────────────────────────────────────────────────
 
 export function useSkills() {
   const { items, loading, refresh } = useCrudList<Skill>("/api/skills");
@@ -435,8 +647,15 @@ export function useSkills() {
     return item as Skill;
   }, [refresh]);
 
-  return { skills: items, loading, refresh, createSkill };
+  const deleteSkill = useCallback(async (id: string) => {
+    await authFetch(`${API_BASE}/api/skills/${id}`, { method: "DELETE" });
+    await refresh();
+  }, [refresh]);
+
+  return { skills: items, loading, refresh, createSkill, deleteSkill };
 }
+
+// ─── Tasks ───────────────────────────────────────────────────────────
 
 export function useTasks(projectId?: string | null) {
   const path = projectId ? `/api/tasks?project_id=${encodeURIComponent(projectId)}` : "/api/tasks";
@@ -454,8 +673,25 @@ export function useTasks(projectId?: string | null) {
     return item as Task;
   }, [refresh]);
 
-  return { tasks: items, loading, refresh, createTask };
+  const retryTask = useCallback(async (id: string) => {
+    await authFetch(`${API_BASE}/api/tasks/${id}/retry`, { method: "POST" });
+    await refresh();
+  }, [refresh]);
+
+  const cancelTask = useCallback(async (id: string) => {
+    await authFetch(`${API_BASE}/api/tasks/${id}/cancel`, { method: "POST" });
+    await refresh();
+  }, [refresh]);
+
+  const deleteTask = useCallback(async (id: string) => {
+    await authFetch(`${API_BASE}/api/tasks/${id}`, { method: "DELETE" });
+    await refresh();
+  }, [refresh]);
+
+  return { tasks: items, loading, refresh, createTask, retryTask, cancelTask, deleteTask };
 }
+
+// ─── Runtime Nodes ───────────────────────────────────────────────────
 
 export function useRuntimeNodes() {
   const { items, loading, refresh } = useCrudList<RuntimeNode>("/api/runtime-nodes");
@@ -472,26 +708,48 @@ export function useRuntimeNodes() {
     return item as RuntimeNode;
   }, [refresh]);
 
-  return { runtimeNodes: items, loading, refresh, createRuntimeNode };
+  const deleteRuntimeNode = useCallback(async (id: string) => {
+    await authFetch(`${API_BASE}/api/runtime-nodes/${id}`, { method: "DELETE" });
+    await refresh();
+  }, [refresh]);
+
+  return { runtimeNodes: items, loading, refresh, createRuntimeNode, deleteRuntimeNode };
 }
 
-export function useSessionStructuredEvents(sessionId: string | null) {
-  const [events, setEvents] = useState<any[]>([]);
+// ─── Schedules ───────────────────────────────────────────────────────
 
-  useEffect(() => {
-    if (!sessionId) {
-      setEvents([]);
-      return;
-    }
-    const ws = new WebSocket(wsUrlWithAuth(`/ws/session-events/${sessionId}`));
-    ws.onmessage = (e) => {
-      try {
-        const evt = JSON.parse(e.data);
-        setEvents((prev) => [...prev.slice(-99), evt]);
-      } catch {}
-    };
-    return () => ws.close();
-  }, [sessionId]);
+export function useSchedules() {
+  const { items, loading, refresh } = useCrudList<Schedule>("/api/schedules");
 
-  return events;
+  const createSchedule = useCallback(async (payload: Partial<Schedule>) => {
+    const res = await authFetch(`${API_BASE}/api/schedules`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error("Failed to create schedule");
+    const item = await res.json();
+    await refresh();
+    return item as Schedule;
+  }, [refresh]);
+
+  const deleteSchedule = useCallback(async (id: string) => {
+    await authFetch(`${API_BASE}/api/schedules/${id}`, { method: "DELETE" });
+    await refresh();
+  }, [refresh]);
+
+  return { schedules: items, loading, refresh, createSchedule, deleteSchedule };
+}
+
+// ─── Audit Log ───────────────────────────────────────────────────────
+
+export function useAuditLog(filters?: { session_id?: string; action?: string; limit?: number }) {
+  const params = new URLSearchParams();
+  if (filters?.session_id) params.set("session_id", filters.session_id);
+  if (filters?.action) params.set("action", filters.action);
+  if (filters?.limit) params.set("limit", String(filters.limit));
+  const qs = params.toString();
+  const path = `/api/audit${qs ? `?${qs}` : ""}`;
+  const { items, loading, refresh } = useCrudList<AuditEntry>(path);
+  return { entries: items, loading, refresh };
 }

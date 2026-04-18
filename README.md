@@ -391,6 +391,86 @@ fork bomb (:(){:|:&};:), > /dev/sd, | sh, | bash
 
 #### `DELETE /api/schedules/{id}` — 删除定时任务
 
+### 项目管理
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/api/projects` | 创建项目 |
+| GET | `/api/projects` | 列出所有项目 |
+| GET | `/api/projects/{id}` | 获取项目详情 |
+| DELETE | `/api/projects/{id}` | 删除项目 |
+
+#### `POST /api/projects` — 创建项目
+
+```json
+{ "name": "my-project", "description": "项目描述" }
+```
+
+### 工作空间管理
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/api/workspaces` | 创建工作空间 |
+| GET | `/api/workspaces?project_id=xxx` | 列出工作空间 |
+| GET | `/api/workspaces/{id}` | 获取工作空间详情 |
+| DELETE | `/api/workspaces/{id}` | 删除工作空间 |
+
+#### `POST /api/workspaces` — 创建工作空间
+
+```json
+{ "project_id": "proj-xxx", "name": "frontend", "path": "/home/user/project", "description": "" }
+```
+
+### 运行时节点管理
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/api/runtime-nodes` | 注册运行时节点 |
+| GET | `/api/runtime-nodes` | 列出所有节点 |
+| GET | `/api/runtime-nodes/{id}` | 获取节点详情 |
+| DELETE | `/api/runtime-nodes/{id}` | 删除节点 |
+
+### 技能管理
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/api/skills` | 创建技能 |
+| GET | `/api/skills` | 列出所有技能 |
+| GET | `/api/skills/{id}` | 获取技能详情 |
+| DELETE | `/api/skills/{id}` | 删除技能 |
+
+#### `POST /api/skills` — 创建技能
+
+```json
+{ "name": "code-review", "type": "prompt", "description": "代码审查", "content": "请审查以下代码变更..." }
+```
+
+### 任务管理
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/api/tasks` | 创建任务 |
+| GET | `/api/tasks?project_id=xxx` | 列出任务 |
+| GET | `/api/tasks/{id}` | 获取任务详情 |
+| DELETE | `/api/tasks/{id}` | 删除任务 |
+| POST | `/api/tasks/{id}/retry` | 重试失败任务 |
+| POST | `/api/tasks/{id}/cancel` | 取消运行中任务 |
+
+#### `POST /api/tasks` — 创建任务
+
+```json
+{
+  "project_id": "proj-xxx",
+  "workspace_id": "ws-xxx",
+  "title": "重构错误处理",
+  "kind": "prompt",
+  "input": "请重构 utils.go 中的错误处理逻辑",
+  "agent_type": "claude"
+}
+```
+
+`kind` 可选值：`"prompt"`（直接输入）或 `"skill"`（引用技能模板）。当 `kind = "skill"` 时需提供 `skill_id`。
+
 ### Hook 端点（内部，无认证）
 
 Agent CLI 内部调用，不需要认证。
@@ -399,7 +479,6 @@ Agent CLI 内部调用，不需要认证。
 |------|------|------|
 | POST | `/api/hooks/pre-tool-use?session_id=xxx` | 工具执行前拦截 |
 | POST | `/api/hooks/notification?session_id=xxx` | 通知回调 |
-| POST | `/api/hooks/feishu` | 飞书卡片交互回调 |
 
 ---
 
@@ -416,11 +495,27 @@ Agent CLI 内部调用，不需要认证。
 { "type": "resize", "rows": 24, "cols": 80 }
 ```
 
-**服务端 → 客户端**：PTY 原始输出流（二进制）。
+**服务端 → 客户端**：格式化的 Agent 输出流（文本）。对于 RuntimeAdapter 会话，输出为结构化事件的文本格式，如 `[tool:write] main.go`、`[tool-result:write] ✓ success`。
 
 认证：连接时需携带 `?token=<auth_token>` 参数。
 
-### `/ws/events` — 事件流
+### `/ws/session-events/{id}` — 结构化事件流
+
+单向推送，实时接收会话的 runtime 结构化事件。
+
+**服务端 → 客户端**（JSON 消息）：
+
+```json
+{ "session_id": "sess-xxx", "type": "assistant.text", "timestamp": "...", "text": "我来帮你重构" }
+{ "session_id": "sess-xxx", "type": "tool.use", "tool_name": "write", "tool_input": "main.go" }
+{ "session_id": "sess-xxx", "type": "tool.result", "tool_name": "write", "tool_success": true, "tool_result": "" }
+```
+
+事件类型：`session.started` / `session.ready` / `assistant.text` / `assistant.thinking` / `tool.use` / `tool.result` / `permission.request` / `permission.resolved` / `session.done` / `session.error`
+
+认证：同上，需 `?token=` 参数。
+
+### `/ws/events` — 全局事件流
 
 单向推送，实时接收所有系统事件。
 

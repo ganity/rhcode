@@ -408,7 +408,12 @@ func buildDescription(toolName string, toolInput map[string]interface{}) string 
 		return fmt.Sprintf("Edit file: %s", file)
 	default:
 		desc, _ := json.Marshal(toolInput)
-		return fmt.Sprintf("%s: %s", toolName, string(desc))
+		text := fmt.Sprintf("%s: %s", toolName, string(desc))
+		if len([]rune(text)) > 500 {
+			runes := []rune(text)
+			text = string(runes[:470]) + fmt.Sprintf("... (已截断，完整内容共 %d 字)", len(runes))
+		}
+		return text
 	}
 }
 

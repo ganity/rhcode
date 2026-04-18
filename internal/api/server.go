@@ -29,7 +29,6 @@ type Server struct {
 	auditLog  *audit.Logger
 	authToken string
 	mux       *http.ServeMux
-	feishu    http.Handler // optional Feishu callback handler
 }
 
 // Config holds server configuration.
@@ -41,7 +40,6 @@ type Config struct {
 	EventEng  *event.Engine
 	AuditLog  *audit.Logger
 	AuthToken string
-	Feishu    http.Handler // optional Feishu callback handler
 }
 
 // NewServer creates a new API server.
@@ -55,7 +53,6 @@ func NewServer(cfg Config) *Server {
 		auditLog:  cfg.AuditLog,
 		authToken: cfg.AuthToken,
 		mux:       http.NewServeMux(),
-		feishu:    cfg.Feishu,
 	}
 	s.registerRoutes()
 	return s
@@ -137,12 +134,6 @@ func (s *Server) registerRoutes() {
 
 	// Embedded Web UI (serve at root, must be last so API routes take priority)
 	s.mux.Handle("GET /", web.Handler())
-}
-
-// SetFeishuHandler registers the Feishu callback handler after server creation.
-func (s *Server) SetFeishuHandler(h http.Handler) {
-	s.feishu = h
-	s.mux.Handle("POST /api/hooks/feishu", h)
 }
 
 // auth is middleware that validates Bearer token.
