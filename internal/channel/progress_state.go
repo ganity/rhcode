@@ -65,6 +65,15 @@ func (a *turnAccumulator) finalOutput() string {
 	if finalText != "" {
 		return finalText
 	}
+	for i := len(a.items) - 1; i >= 0; i-- {
+		item := a.items[i]
+		if item.Kind == progressToolResult {
+			text := strings.TrimSpace(item.Text)
+			if text != "" {
+				return text
+			}
+		}
+	}
 	if a.errorText != "" {
 		return "会话错误: " + strings.TrimSpace(a.errorText)
 	}

@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -60,20 +61,29 @@ type TelegramConfig struct {
 
 // FeishuConfig holds Feishu bot settings.
 type FeishuConfig struct {
-	AppID      string `toml:"app_id"`
-	AppSecret  string `toml:"app_secret"`
-	EnableCard bool   `toml:"enable_card"`
+	AppID                   string `toml:"app_id"`
+	AppSecret               string `toml:"app_secret"`
+	EnableCard              bool   `toml:"enable_card"`
+	SendReferencedFilesBack bool   `toml:"send_referenced_files_back"`
 }
 
 // ClaudeConfig holds Claude Code specific settings.
 type ClaudeConfig struct {
-	DefaultModel string `toml:"default_model"`
+	DefaultModel               string `toml:"default_model"`
+	BaseURL                    string `toml:"base_url"`
+	AuthToken                  string `toml:"auth_token"`
+	DisableNonessentialTraffic bool   `toml:"disable_nonessential_traffic"`
+	DangerouslySkipPermissions bool   `toml:"dangerously_skip_permissions"`
 }
 
 // CodexConfig holds Codex specific settings.
 type CodexConfig struct {
-	DefaultModel string `toml:"default_model"`
-	FullAuto     bool   `toml:"full_auto"`
+	DefaultModel        string   `toml:"default_model"`
+	FullAuto            bool     `toml:"full_auto"`
+	Backend             string   `toml:"backend"`
+	AppServerURL        string   `toml:"app_server_url"`
+	CodexHome           string   `toml:"codex_home"`
+	AppServerWorkspaces []string `toml:"app_server_workspaces"`
 }
 
 // StoreConfig holds storage settings.
@@ -96,9 +106,13 @@ func DefaultConfig() *Config {
 		},
 		Approval: ApprovalConfig{
 			TimeoutSecs: 300,
+			Mode:        "permissive",
 		},
 		Store: StoreConfig{
 			DBPath: "rhcode.db",
+		},
+		Codex: CodexConfig{
+			Backend: "exec_json",
 		},
 	}
 }
@@ -223,11 +237,21 @@ func assignConfigValue(cfg *Config, section, key, value string) {
 			cfg.Feishu.AppSecret = unquote(value)
 		case "enable_card":
 			cfg.Feishu.EnableCard = value == "true"
+		case "send_referenced_files_back":
+			cfg.Feishu.SendReferencedFilesBack = value == "true"
 		}
 	case "claude_code":
 		switch key {
 		case "default_model":
 			cfg.Claude.DefaultModel = unquote(value)
+		case "base_url":
+			cfg.Claude.BaseURL = unquote(value)
+		case "auth_token":
+			cfg.Claude.AuthToken = unquote(value)
+		case "disable_nonessential_traffic":
+			cfg.Claude.DisableNonessentialTraffic = value == "true"
+		case "dangerously_skip_permissions":
+			cfg.Claude.DangerouslySkipPermissions = value == "true"
 		}
 	case "codex":
 		switch key {
@@ -235,6 +259,14 @@ func assignConfigValue(cfg *Config, section, key, value string) {
 			cfg.Codex.DefaultModel = unquote(value)
 		case "full_auto":
 			cfg.Codex.FullAuto = value == "true"
+		case "backend":
+			cfg.Codex.Backend = unquote(value)
+		case "app_server_url":
+			cfg.Codex.AppServerURL = unquote(value)
+		case "codex_home":
+			cfg.Codex.CodexHome = unquote(value)
+		case "app_server_workspaces":
+			cfg.Codex.AppServerWorkspaces = parseStringArray(value)
 		}
 	case "store":
 		switch key {
@@ -262,4 +294,102 @@ func assignConfigValue(cfg *Config, section, key, value string) {
 			cfg.Hooks.Notification = unquote(value)
 		}
 	}
+}
+
+// Save writes the current config to a TOML file.
+func Save(path string, cfg *Config) error {
+	if cfg == nil {
+		return fmt.Errorf("config is nil")
+	}
+	var sb strings.Builder
+	sb.WriteString("# rhcode configuration\n\n")
+
+	sb.WriteString("[server]\n")
+	sb.WriteString(fmt.Sprintf("port = %d\n", cfg.Server.Port))
+	sb.WriteString(fmt.Sprintf("auth_token = %q\n\n", cfg.Server.AuthToken))
+
+	sb.WriteString("[session]\n")
+	sb.WriteString(fmt.Sprintf("default_workspace = %q\n", cfg.Session.DefaultWorkspace))
+	sb.WriteString(fmt.Sprintf("idle_timeout_mins = %d\n", cfg.Session.IdleTimeoutMins))
+	sb.WriteString(fmt.Sprintf("zombie_timeout_mins = %d\n\n", cfg.Session.ZombieTimeoutMins))
+
+	sb.WriteString("[approval]\n")
+	sb.WriteString(fmt.Sprintf("timeout_secs = %d\n", cfg.Approval.TimeoutSecs))
+	sb.WriteString(fmt.Sprintf("mode = %q\n\n", cfg.Approval.Mode))
+
+	sb.WriteString("[telegram]\n")
+	sb.WriteString(fmt.Sprintf("token = %q\n", cfg.Telegram.Token))
+	sb.WriteString("allowed_ids = [")
+	for i, id := range cfg.Telegram.AllowedIDs {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString(fmt.Sprintf("%d", id))
+	}
+	sb.WriteString("]\n\n")
+
+	sb.WriteString("[feishu]\n")
+	sb.WriteString(fmt.Sprintf("app_id = %q\n", cfg.Feishu.AppID))
+	sb.WriteString(fmt.Sprintf("app_secret = %q\n", cfg.Feishu.AppSecret))
+	sb.WriteString(fmt.Sprintf("enable_card = %t\n", cfg.Feishu.EnableCard))
+	sb.WriteString(fmt.Sprintf("send_referenced_files_back = %t\n\n", cfg.Feishu.SendReferencedFilesBack))
+
+	sb.WriteString("[claude_code]\n")
+	sb.WriteString(fmt.Sprintf("default_model = %q\n", cfg.Claude.DefaultModel))
+	sb.WriteString(fmt.Sprintf("base_url = %q\n", cfg.Claude.BaseURL))
+	sb.WriteString(fmt.Sprintf("auth_token = %q\n", cfg.Claude.AuthToken))
+	sb.WriteString(fmt.Sprintf("disable_nonessential_traffic = %t\n", cfg.Claude.DisableNonessentialTraffic))
+	sb.WriteString(fmt.Sprintf("dangerously_skip_permissions = %t\n\n", cfg.Claude.DangerouslySkipPermissions))
+
+	sb.WriteString("[codex]\n")
+	sb.WriteString(fmt.Sprintf("default_model = %q\n", cfg.Codex.DefaultModel))
+	sb.WriteString(fmt.Sprintf("full_auto = %t\n", cfg.Codex.FullAuto))
+	sb.WriteString(fmt.Sprintf("backend = %q\n", cfg.Codex.Backend))
+	sb.WriteString(fmt.Sprintf("app_server_url = %q\n", cfg.Codex.AppServerURL))
+	sb.WriteString(fmt.Sprintf("codex_home = %q\n", cfg.Codex.CodexHome))
+	sb.WriteString("app_server_workspaces = [")
+	for i, workspace := range cfg.Codex.AppServerWorkspaces {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString(fmt.Sprintf("%q", workspace))
+	}
+	sb.WriteString("]\n\n")
+
+	sb.WriteString("[store]\n")
+	sb.WriteString(fmt.Sprintf("db_path = %q\n", cfg.Store.DBPath))
+	sb.WriteString(fmt.Sprintf("type = %q\n", cfg.Store.Type))
+	sb.WriteString(fmt.Sprintf("redis_url = %q\n\n", cfg.Store.RedisURL))
+
+	sb.WriteString("[scheduler]\n")
+	sb.WriteString(fmt.Sprintf("enabled = %t\n", cfg.Scheduler.Enabled))
+	sb.WriteString(fmt.Sprintf("tick_interval_secs = %d\n\n", cfg.Scheduler.TickIntervalSecs))
+
+	sb.WriteString("[hooks]\n")
+	sb.WriteString(fmt.Sprintf("pre_tool_use = %q\n", cfg.Hooks.PreToolUse))
+	sb.WriteString(fmt.Sprintf("post_tool_use = %q\n", cfg.Hooks.PostToolUse))
+	sb.WriteString(fmt.Sprintf("notification = %q\n", cfg.Hooks.Notification))
+
+	return os.WriteFile(path, []byte(sb.String()), 0644)
+}
+
+func parseStringArray(value string) []string {
+	value = strings.TrimSpace(value)
+	if !strings.HasPrefix(value, "[") || !strings.HasSuffix(value, "]") {
+		return nil
+	}
+	inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(value, "["), "]"))
+	if inner == "" {
+		return []string{}
+	}
+	parts := strings.Split(inner, ",")
+	result := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		result = append(result, unquote(part))
+	}
+	return result
 }

@@ -126,7 +126,7 @@ zombie_timeout_mins = 15       # Agent 无响应检测超时（分钟）
 
 [approval]
 timeout_secs = 300             # 审批请求超时自动拒绝（秒）
-mode = "moderate"              # 全局默认审批模式：strict / moderate / permissive
+mode = "permissive"            # 全局默认审批模式：strict / moderate / permissive
 
 [telegram]
 token = ""                     # Bot Token（从 @BotFather 获取）
@@ -139,10 +139,18 @@ enable_card = true             # 是否启用交互式审批卡片
 
 [claude_code]
 default_model = ""             # Claude Code 默认模型（空 = 使用 Claude 自身默认值）
+base_url = ""                  # Claude Code 的 ANTHROPIC_BASE_URL
+auth_token = ""                # Claude Code 的 ANTHROPIC_AUTH_TOKEN
+disable_nonessential_traffic = true   # 设置 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+dangerously_skip_permissions = true   # 启动时添加 --dangerously-skip-permissions
 
 [codex]
 default_model = ""             # Codex 默认模型（空 = 使用 Codex 自身默认值）
 full_auto = false              # false = --yolo（无限制），true = --full-auto（沙箱）
+backend = "exec_json"          # Codex backend：exec_json / app_server
+app_server_url = "stdio://"    # app_server transport，默认 stdio://
+codex_home = ""                # 可选，覆盖 CODEX_HOME
+app_server_workspaces = []     # 可选，命中的工作目录强制走 app_server
 
 [store]
 db_path = "rhcode.db"          # SQLite 数据库路径
@@ -181,7 +189,7 @@ notification = ""              # 自定义 Notification hook 脚本路径
 | 字段 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `timeout_secs` | int | 300 | 审批请求 N 秒后自动拒绝 |
-| `mode` | string | "moderate" | 全局默认审批模式，可被会话级 /mode 命令覆盖 |
+| `mode` | string | "permissive" | 全局默认审批模式，可被会话级 /mode 命令覆盖 |
 
 #### `[store]`
 

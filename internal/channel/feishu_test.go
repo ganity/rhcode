@@ -112,8 +112,8 @@ func TestFeishuBeginProgressTurnResetsState(t *testing.T) {
 	if got := snap.acc.finalOutput(); got != "" {
 		t.Fatalf("final text = %q, want empty", got)
 	}
-	if snap.mode != feishuReplyModeCard {
-		t.Fatalf("mode = %q, want %q", snap.mode, feishuReplyModeCard)
+	if snap.mode != feishuReplyModeText {
+		t.Fatalf("mode = %q, want %q", snap.mode, feishuReplyModeText)
 	}
 }
 
@@ -283,6 +283,26 @@ func TestSplitTextForLimit(t *testing.T) {
 		if len([]rune(part)) > feishuMessageLimit {
 			t.Fatalf("part %d too long: %d", i, len([]rune(part)))
 		}
+	}
+}
+
+func TestFeishuReviewReturnsTextContent(t *testing.T) {
+	bot := newFeishuTestBot(t)
+	workspace := t.TempDir()
+	sess, err := bot.config.SessMgr.CreateSession("demo", core.AgentCodex, workspace)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	bot.setActiveSession("ou_test", sess.ID)
+	reply := bot.feishuHandleReview("ou_test", nil)
+	if strings.TrimSpace(reply.Content) == "" {
+		t.Fatal("expected non-empty content")
+	}
+	if strings.TrimSpace(reply.Fallback) == "" {
+		t.Fatal("expected non-empty fallback")
+	}
+	if len(reply.Actions) != 0 {
+		t.Fatalf("expected no actions, got %d", len(reply.Actions))
 	}
 }
 

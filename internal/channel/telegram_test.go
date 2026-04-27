@@ -80,6 +80,26 @@ func TestTelegramNewSessionValidation(t *testing.T) {
 	}
 }
 
+func TestNewSessionNameAndWorkspaceTreatsPathAsWorkspace(t *testing.T) {
+	name, workspace := newSessionNameAndWorkspace([]string{"~/code/train"})
+	if name != "train" {
+		t.Fatalf("name = %q, want train", name)
+	}
+	if workspace != "~/code/train" {
+		t.Fatalf("workspace = %q, want ~/code/train", workspace)
+	}
+}
+
+func TestNewSessionNameAndWorkspaceTreatsPlainNameNormally(t *testing.T) {
+	name, workspace := newSessionNameAndWorkspace([]string{"demo"})
+	if name != "demo" {
+		t.Fatalf("name = %q, want demo", name)
+	}
+	if workspace != "~/projects/demo" {
+		t.Fatalf("workspace = %q, want ~/projects/demo", workspace)
+	}
+}
+
 func TestTelegramCallbackInvalidData(t *testing.T) {
 	bot := NewTelegramBot(TelegramConfig{})
 	resp := bot.HandleCallback(1, "invalid")

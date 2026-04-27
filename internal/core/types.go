@@ -41,6 +41,14 @@ type Session struct {
 	PausedAt       *int64        `json:"paused_at,omitempty"`
 }
 
+// ClaudeRuntimeConfig holds server-side default startup options for Claude sessions.
+type ClaudeRuntimeConfig struct {
+	BaseURL                    string `json:"base_url,omitempty"`
+	AuthToken                  string `json:"auth_token,omitempty"`
+	DisableNonessentialTraffic bool   `json:"disable_nonessential_traffic,omitempty"`
+	DangerouslySkipPermissions bool   `json:"dangerously_skip_permissions,omitempty"`
+}
+
 // ApprovalStatus represents the status of an approval request.
 type ApprovalStatus string
 
@@ -99,6 +107,21 @@ type Event struct {
 	SessionID string    `json:"session_id"`
 	Data      any       `json:"data"`
 	Timestamp int64     `json:"timestamp"`
+}
+
+// ConsoleEvent is the durable, user-visible event stream for a session.
+type ConsoleEvent struct {
+	ID        string         `json:"id"`
+	SessionID string         `json:"session_id"`
+	Seq       int64          `json:"seq"`
+	Type      string         `json:"type"`
+	Source    string         `json:"source"`
+	Role      string         `json:"role,omitempty"`
+	Text      string         `json:"text,omitempty"`
+	ToolName  string         `json:"tool_name,omitempty"`
+	Status    string         `json:"status,omitempty"`
+	Metadata  map[string]any `json:"metadata,omitempty"`
+	CreatedAt int64          `json:"created_at"`
 }
 
 // GenerateID creates a unique ID with the given prefix.

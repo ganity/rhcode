@@ -286,3 +286,91 @@ func TestSQLiteStoreTaskLayerCRUD(t *testing.T) {
 		t.Fatalf("DeleteSessionBinding: %v", err)
 	}
 }
+
+func TestSQLiteStoreConsoleEvents(t *testing.T) {
+	store, err := NewSQLiteStore(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatalf("Failed to create store: %v", err)
+	}
+	defer store.Close()
+
+	sess := &core.Session{
+		ID:           "sess-console",
+		Name:         "Console Test",
+		AgentType:    core.AgentCodex,
+		Workspace:    "/tmp/console",
+		Status:       core.StatusIdle,
+		CreatedAt:    time.Now().Unix(),
+		LastActiveAt: time.Now().Unix(),
+	}
+	if err := store.SaveSession(sess); err != nil {
+		t.Fatalf("SaveSession: %v", err)
+	}
+
+	seq, err := store.NextConsoleSeq(sess.ID)
+	if err != nil {
+		t.Fatalf("NextConsoleSeq initial: %v", err)
+	}
+	if seq != 1 {
+		t.Fatalf("expected first seq 1, got %d", seq)
+	}
+
+	evt1 := &core.ConsoleEvent{
+		ID:        "cev-1",
+		SessionID: sess.ID,
+		Seq:       seq,
+		Type:      "user.input",
+		Source:    "web",
+		Role:      "user",
+		Text:      "hello",
+		Metadata:  map[string]any{"attachments": 2},
+		CreatedAt: 111,
+	}
+	if err := store.SaveConsoleEvent(evt1); err != nil {
+		t.Fatalf("SaveConsoleEvent evt1: %v", err)
+	}
+
+	seq, err = store.NextConsoleSeq(sess.ID)
+	if err != nil {
+		t.Fatalf("NextConsoleSeq second: %v", err)
+	}
+	if seq != 2 {
+		t.Fatalf("expected second seq 2, got %d", seq)
+	}
+
+	evt2 := &core.ConsoleEvent{
+		ID:        "cev-2",
+		SessionID: sess.ID,
+		Seq:       seq,
+		Type:      "assistant.text",
+		Source:    "runtime",
+		Role:      "assistant",
+		Text:      "world",
+		CreatedAt: 222,
+	}
+	if err := store.SaveConsoleEvent(evt2); err != nil {
+		t.Fatalf("SaveConsoleEvent evt2: %v", err)
+	}
+
+	events, err := store.ListConsoleEvents(sess.ID, 0, 10)
+	if err != nil {
+		t.Fatalf("ListConsoleEvents: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("expected 2 console events, got %d", len(events))
+	}
+	if events[0].Seq != 1 || events[1].Seq != 2 {
+		t.Fatalf("unexpected sequence ordering: %#v", events)
+	}
+	if got := events[0].Metadata["attachments"]; got != float64(2) && got != 2 {
+		t.Fatalf("expected attachments metadata 2, got %#v", got)
+	}
+
+	afterOne, err := store.ListConsoleEvents(sess.ID, 1, 10)
+	if err != nil {
+		t.Fatalf("ListConsoleEvents after seq: %v", err)
+	}
+	if len(afterOne) != 1 || afterOne[0].ID != "cev-2" {
+		t.Fatalf("unexpected filtered result: %#v", afterOne)
+	}
+}

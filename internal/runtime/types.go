@@ -46,6 +46,7 @@ type Session interface {
 	Start(ctx context.Context) error
 	Send(prompt string) error
 	SendWithAttachments(prompt string, attachments []core.Attachment) error
+	ResolvePermissionRequest(requestID string, approved bool) error
 	Close() error
 	Interrupt() error
 	Events() <-chan Event

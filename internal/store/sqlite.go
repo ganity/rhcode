@@ -80,6 +80,21 @@ func (s *SQLiteStore) migrate() error {
 			timestamp INTEGER NOT NULL
 		);
 
+		CREATE TABLE IF NOT EXISTS session_console_events (
+			id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL,
+			seq INTEGER NOT NULL,
+			type TEXT NOT NULL,
+			source TEXT NOT NULL DEFAULT '',
+			role TEXT DEFAULT '',
+			text TEXT DEFAULT '',
+			tool_name TEXT DEFAULT '',
+			status TEXT DEFAULT '',
+			metadata TEXT DEFAULT '',
+			created_at INTEGER NOT NULL,
+			UNIQUE(session_id, seq)
+		);
+
 		CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status);
 		CREATE INDEX IF NOT EXISTS idx_approvals_session_id ON approvals(session_id);
 		CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);
@@ -87,6 +102,9 @@ func (s *SQLiteStore) migrate() error {
 		CREATE INDEX IF NOT EXISTS idx_events_type ON events(type);
 		CREATE INDEX IF NOT EXISTS idx_events_session_id ON events(session_id);
 		CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp);
+		CREATE INDEX IF NOT EXISTS idx_console_events_session_seq ON session_console_events(session_id, seq);
+		CREATE INDEX IF NOT EXISTS idx_console_events_session_time ON session_console_events(session_id, created_at);
+		CREATE INDEX IF NOT EXISTS idx_console_events_type ON session_console_events(type);
 
 		CREATE TABLE IF NOT EXISTS audit_log (
 			id TEXT PRIMARY KEY,
@@ -483,6 +501,67 @@ func (s *SQLiteStore) ListEvents(limit int) ([]*core.Event, error) {
 		var data any
 		if json.Unmarshal([]byte(dataStr), &data) == nil {
 			e.Data = data
+		}
+		events = append(events, &e)
+	}
+	return events, rows.Err()
+}
+
+// NextConsoleSeq returns the next sequence number for a session console event.
+func (s *SQLiteStore) NextConsoleSeq(sessionID string) (int64, error) {
+	var maxSeq sql.NullInt64
+	err := s.db.QueryRow(`SELECT MAX(seq) FROM session_console_events WHERE session_id = ?`, sessionID).Scan(&maxSeq)
+	if err != nil {
+		return 0, err
+	}
+	if !maxSeq.Valid {
+		return 1, nil
+	}
+	return maxSeq.Int64 + 1, nil
+}
+
+// SaveConsoleEvent persists a console event.
+func (s *SQLiteStore) SaveConsoleEvent(e *core.ConsoleEvent) error {
+	metadata := "{}"
+	if e.Metadata != nil {
+		if b, err := json.Marshal(e.Metadata); err == nil {
+			metadata = string(b)
+		}
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO session_console_events
+			(id, session_id, seq, type, source, role, text, tool_name, status, metadata, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, e.ID, e.SessionID, e.Seq, e.Type, e.Source, e.Role, e.Text, e.ToolName, e.Status, metadata, e.CreatedAt)
+	return err
+}
+
+// ListConsoleEvents lists console events for a session after the given sequence.
+func (s *SQLiteStore) ListConsoleEvents(sessionID string, afterSeq int64, limit int) ([]*core.ConsoleEvent, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 500
+	}
+	rows, err := s.db.Query(`
+		SELECT id, session_id, seq, type, source, role, text, tool_name, status, metadata, created_at
+		FROM session_console_events
+		WHERE session_id = ? AND seq > ?
+		ORDER BY seq ASC
+		LIMIT ?
+	`, sessionID, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var events []*core.ConsoleEvent
+	for rows.Next() {
+		var e core.ConsoleEvent
+		var metadata string
+		if err := rows.Scan(&e.ID, &e.SessionID, &e.Seq, &e.Type, &e.Source, &e.Role, &e.Text, &e.ToolName, &e.Status, &metadata, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		if metadata != "" {
+			_ = json.Unmarshal([]byte(metadata), &e.Metadata)
 		}
 		events = append(events, &e)
 	}

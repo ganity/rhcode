@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   useProjects,
   useWorkspaces,
@@ -8,6 +8,7 @@ import {
   useRuntimeNodes,
   useSchedules,
   useAuditLog,
+  useClaudeSettings,
   Project,
   Workspace,
   Skill,
@@ -316,6 +317,81 @@ function SchedulesSection() {
 
 // ─── Audit Log Section ───────────────────────────────────────────────
 
+function ClaudeSection() {
+  const { settings, loading, saveSettings } = useClaudeSettings();
+  const [baseURL, setBaseURL] = useState("");
+  const [authToken, setAuthToken] = useState("");
+  const [replaceToken, setReplaceToken] = useState(false);
+  const [disableTraffic, setDisableTraffic] = useState(false);
+  const [skipPermissions, setSkipPermissions] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (settings) {
+      setBaseURL(settings.base_url || "");
+      setDisableTraffic(settings.disable_nonessential_traffic);
+      setSkipPermissions(settings.dangerously_skip_permissions);
+    }
+  }, [settings]);
+
+  const handleSave = async () => {
+    setSaving(true);
+    setNotice(null);
+    try {
+      await saveSettings({
+        base_url: baseURL.trim(),
+        auth_token: authToken,
+        update_auth_token: replaceToken,
+        disable_nonessential_traffic: disableTraffic,
+        dangerously_skip_permissions: skipPermissions,
+      });
+      setAuthToken("");
+      setReplaceToken(false);
+      setNotice("Claude 默认启动配置已保存。新建/恢复的 Claude 会话会使用这些设置。");
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "保存失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section>
+      <SectionHeader title="Claude" count={1} />
+      <div className="rounded-lg border border-zinc-800 dark:border-zinc-800 light:border-zinc-200 bg-zinc-900 dark:bg-zinc-900 light:bg-white p-4 space-y-3">
+        <p className="text-xs text-zinc-500">配置服务端 Claude 启动参数。新建、恢复和重建 Claude 会话时都会自动注入。</p>
+        <div className="space-y-1">
+          <label className="text-[11px] text-zinc-400">Anthropic Base URL</label>
+          <input value={baseURL} onChange={(e) => setBaseURL(e.target.value)} placeholder="http://101.200.221.43:8012" className="w-full bg-zinc-800 dark:bg-zinc-800 light:bg-white border border-zinc-700 dark:border-zinc-700 light:border-zinc-300 rounded px-3 py-1.5 text-sm text-zinc-200 dark:text-zinc-200 light:text-zinc-800 font-mono" />
+        </div>
+        <div className="space-y-1">
+          <label className="text-[11px] text-zinc-400">Anthropic Auth Token</label>
+          <input value={authToken} onChange={(e) => setAuthToken(e.target.value)} type="password" placeholder={settings?.has_auth_token ? settings.auth_token_masked || "已保存" : "sk-..."} className="w-full bg-zinc-800 dark:bg-zinc-800 light:bg-white border border-zinc-700 dark:border-zinc-700 light:border-zinc-300 rounded px-3 py-1.5 text-sm text-zinc-200 dark:text-zinc-200 light:text-zinc-800 font-mono" />
+          <label className="flex items-center gap-2 text-xs text-zinc-400">
+            <input type="checkbox" checked={replaceToken} onChange={(e) => setReplaceToken(e.target.checked)} />
+            更新保存的 Token
+          </label>
+        </div>
+        <label className="flex items-center gap-2 text-sm text-zinc-300">
+          <input type="checkbox" checked={disableTraffic} onChange={(e) => setDisableTraffic(e.target.checked)} />
+          设置 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`
+        </label>
+        <label className="flex items-center gap-2 text-sm text-zinc-300">
+          <input type="checkbox" checked={skipPermissions} onChange={(e) => setSkipPermissions(e.target.checked)} />
+          启动时添加 `--dangerously-skip-permissions`
+        </label>
+        {notice && <div className="text-xs text-zinc-500">{notice}</div>}
+        <div className="flex justify-end">
+          <button onClick={handleSave} disabled={loading || saving || (replaceToken && !authToken.trim())} className="text-xs px-3 py-1.5 rounded bg-blue-600 hover:bg-blue-500 disabled:opacity-40 transition-colors">
+            {saving ? "保存中..." : "保存 Claude 设置"}
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function AuditLogSection() {
   const { entries, loading } = useAuditLog({ limit: 50 });
 
@@ -368,6 +444,7 @@ export default function SettingsPage() {
         <ProjectsSection />
         <WorkspacesSection />
         <SkillsSection />
+        <ClaudeSection />
         <RuntimeNodesSection />
         <SchedulesSection />
         <AuditLogSection />

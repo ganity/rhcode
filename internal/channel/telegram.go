@@ -260,11 +260,12 @@ func (b *TelegramBot) handleCommandText(userID int64, text string) string {
 	default:
 		// If user has an active session, forward as input
 		if sessID := b.getActiveSession(userID); sessID != "" {
+			b.markAwaitingOutput(sessID)
+			b.ensureObserved(sessID)
 			err := b.config.SessMgr.SendInput(sessID, text+"\n")
 			if err != nil {
 				return fmt.Sprintf("Error: %v", err)
 			}
-			b.markAwaitingOutput(sessID)
 			b.ensureObserved(sessID)
 			return "Sent to session, processing..."
 		}
@@ -332,6 +333,7 @@ func (b *TelegramBot) ensureObserved(sessionID string) {
 	}
 	ch, unsubscribe, err := b.config.SessMgr.SubscribeRuntimeEvents(sessionID, 128)
 	if err != nil {
+		log.Printf("[Telegram] observe subscribe failed session=%s err=%v", sessionID, err)
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -741,11 +743,7 @@ func (b *TelegramBot) handleNew(userID int64, args []string) string {
 		return "Agent type must be 'claude' or 'codex'"
 	}
 
-	name := args[1]
-	workspace := "~/projects/" + name
-	if len(args) > 2 {
-		workspace = args[2]
-	}
+	name, workspace := newSessionNameAndWorkspace(args[1:])
 
 	sess, err := b.config.SessMgr.CreateSession(name, agentType, workspace)
 	if err != nil {
@@ -755,6 +753,18 @@ func (b *TelegramBot) handleNew(userID int64, args []string) string {
 	b.setActiveSession(userID, sess.ID)
 	return fmt.Sprintf("Created session '%s' (%s) in %s\nSession ID: %s",
 		name, agentType, workspace, sess.ID)
+}
+
+func newSessionNameAndWorkspace(args []string) (string, string) {
+	name := args[0]
+	if isPathLike(name) {
+		return pathBase(name), name
+	}
+	workspace := "~/projects/" + name
+	if len(args) > 1 {
+		workspace = args[1]
+	}
+	return name, workspace
 }
 
 func (b *TelegramBot) handleList(userID int64) string {
@@ -886,7 +896,7 @@ func (b *TelegramBot) handleMode(userID int64, args []string) string {
 	}
 	currentMode := sess.ApprovalMode
 	if currentMode == "" {
-		currentMode = "moderate (default)"
+		currentMode = "permissive (default)"
 	}
 	return fmt.Sprintf("Engine: %s | Approval mode: %s", sess.AgentType, currentMode)
 }

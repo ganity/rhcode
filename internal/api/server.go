@@ -5,12 +5,16 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/user/rhcode/internal/approval"
 	"github.com/user/rhcode/internal/audit"
+	"github.com/user/rhcode/internal/config"
 	"github.com/user/rhcode/internal/core"
 	"github.com/user/rhcode/internal/event"
 	"github.com/user/rhcode/internal/hook"
@@ -21,38 +25,46 @@ import (
 
 // Server is the HTTP + WebSocket API server.
 type Server struct {
-	addr      string
-	sessMgr   *session.Manager
-	broker    *approval.Broker
-	hookMgr   *hook.Handler
-	eventEng  *event.Engine
-	auditLog  *audit.Logger
-	authToken string
-	mux       *http.ServeMux
+	addr       string
+	sessMgr    *session.Manager
+	broker     *approval.Broker
+	hookMgr    *hook.Handler
+	eventEng   *event.Engine
+	auditLog   *audit.Logger
+	authToken  string
+	configPath string
+	mux        *http.ServeMux
+}
+
+type sessionDetailResponse struct {
+	*core.Session
+	Runtime *session.RuntimeDiagnostics `json:"runtime,omitempty"`
 }
 
 // Config holds server configuration.
 type Config struct {
-	Addr      string
-	SessMgr   *session.Manager
-	Broker    *approval.Broker
-	HookMgr   *hook.Handler
-	EventEng  *event.Engine
-	AuditLog  *audit.Logger
-	AuthToken string
+	Addr       string
+	SessMgr    *session.Manager
+	Broker     *approval.Broker
+	HookMgr    *hook.Handler
+	EventEng   *event.Engine
+	AuditLog   *audit.Logger
+	AuthToken  string
+	ConfigPath string
 }
 
 // NewServer creates a new API server.
 func NewServer(cfg Config) *Server {
 	s := &Server{
-		addr:      cfg.Addr,
-		sessMgr:   cfg.SessMgr,
-		broker:    cfg.Broker,
-		hookMgr:   cfg.HookMgr,
-		eventEng:  cfg.EventEng,
-		auditLog:  cfg.AuditLog,
-		authToken: cfg.AuthToken,
-		mux:       http.NewServeMux(),
+		addr:       cfg.Addr,
+		sessMgr:    cfg.SessMgr,
+		broker:     cfg.Broker,
+		hookMgr:    cfg.HookMgr,
+		eventEng:   cfg.EventEng,
+		auditLog:   cfg.AuditLog,
+		authToken:  cfg.AuthToken,
+		configPath: cfg.ConfigPath,
+		mux:        http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
@@ -80,6 +92,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/sessions/{id}/mode", s.auth(s.handleSetMode))
 	s.mux.HandleFunc("POST /api/sessions/{id}/review", s.auth(s.handleReview))
 	s.mux.HandleFunc("GET /api/sessions/{id}/events", s.auth(s.handleSessionEvents))
+	s.mux.HandleFunc("GET /api/sessions/{id}/console-events", s.auth(s.handleSessionConsoleEvents))
 
 	// Approval management
 	s.mux.HandleFunc("GET /api/approvals", s.auth(s.handleListApprovals))
@@ -88,6 +101,8 @@ func (s *Server) registerRoutes() {
 
 	// Audit log
 	s.mux.HandleFunc("GET /api/audit", s.auth(s.handleListAudit))
+	s.mux.HandleFunc("GET /api/settings/claude", s.auth(s.handleGetClaudeSettings))
+	s.mux.HandleFunc("PUT /api/settings/claude", s.auth(s.handleSetClaudeSettings))
 
 	// Schedule management
 	s.mux.HandleFunc("POST /api/schedules", s.auth(s.handleCreateSchedule))
@@ -130,6 +145,7 @@ func (s *Server) registerRoutes() {
 	// WebSocket
 	s.mux.HandleFunc("GET /ws/session/{id}", s.auth(s.handleSessionWS))
 	s.mux.HandleFunc("GET /ws/session-events/{id}", s.auth(s.handleSessionEventsWS))
+	s.mux.HandleFunc("GET /ws/session-console/{id}", s.auth(s.handleSessionConsoleWS))
 	s.mux.HandleFunc("GET /ws/events", s.auth(s.handleEventsWS))
 
 	// Embedded Web UI (serve at root, must be last so API routes take priority)
@@ -199,7 +215,17 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, sess)
+	writeJSON(w, http.StatusOK, sessionDetailResponse{
+		Session: sess,
+		Runtime: ptrDiagnostics(s.sessMgr.GetRuntimeDiagnostics(id)),
+	})
+}
+
+func ptrDiagnostics(diag session.RuntimeDiagnostics) *session.RuntimeDiagnostics {
+	if diag.Backend == "" && diag.AgentSessionID == "" && len(diag.ContextUsage) == 0 {
+		return nil
+	}
+	return &diag
 }
 
 // handleDeleteSession handles DELETE /api/sessions/{id}
@@ -255,7 +281,7 @@ func (s *Server) handleSendInput(w http.ResponseWriter, r *http.Request) {
 		}
 		attachments = append(attachments, attachment)
 	}
-	if err := s.sessMgr.SendInputWithAttachments(id, req.Input, attachments); err != nil {
+	if err := s.sessMgr.SendInputWithAttachmentsAndSource(id, req.Input, attachments, "web"); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -279,6 +305,86 @@ func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
 	// Update hook handler's per-session mode override
 	s.hookMgr.SetSessionMode(id, req.Mode)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "mode": req.Mode})
+}
+
+func (s *Server) handleGetClaudeSettings(w http.ResponseWriter, r *http.Request) {
+	cfg := s.sessMgr.GetClaudeRuntimeConfig()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"base_url":                     cfg.BaseURL,
+		"auth_token_masked":            maskSecret(cfg.AuthToken),
+		"has_auth_token":               strings.TrimSpace(cfg.AuthToken) != "",
+		"disable_nonessential_traffic": cfg.DisableNonessentialTraffic,
+		"dangerously_skip_permissions": cfg.DangerouslySkipPermissions,
+	})
+}
+
+func (s *Server) handleSetClaudeSettings(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		BaseURL                    string `json:"base_url"`
+		AuthToken                  string `json:"auth_token"`
+		UpdateAuthToken            bool   `json:"update_auth_token"`
+		DisableNonessentialTraffic bool   `json:"disable_nonessential_traffic"`
+		DangerouslySkipPermissions bool   `json:"dangerously_skip_permissions"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+
+	current := s.sessMgr.GetClaudeRuntimeConfig()
+	current.BaseURL = strings.TrimSpace(req.BaseURL)
+	current.DisableNonessentialTraffic = req.DisableNonessentialTraffic
+	current.DangerouslySkipPermissions = req.DangerouslySkipPermissions
+	if req.UpdateAuthToken {
+		current.AuthToken = strings.TrimSpace(req.AuthToken)
+	}
+	s.sessMgr.SetClaudeRuntimeConfig(current)
+
+	if err := s.persistClaudeSettings(current); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":                       "ok",
+		"base_url":                     current.BaseURL,
+		"auth_token_masked":            maskSecret(current.AuthToken),
+		"has_auth_token":               strings.TrimSpace(current.AuthToken) != "",
+		"disable_nonessential_traffic": current.DisableNonessentialTraffic,
+		"dangerously_skip_permissions": current.DangerouslySkipPermissions,
+	})
+}
+
+func (s *Server) persistClaudeSettings(runtimeCfg core.ClaudeRuntimeConfig) error {
+	if strings.TrimSpace(s.configPath) == "" {
+		return fmt.Errorf("server config path is not configured")
+	}
+	cfg, err := config.Load(s.configPath)
+	if err != nil {
+		return err
+	}
+	cfg.Claude.BaseURL = runtimeCfg.BaseURL
+	cfg.Claude.AuthToken = runtimeCfg.AuthToken
+	cfg.Claude.DisableNonessentialTraffic = runtimeCfg.DisableNonessentialTraffic
+	cfg.Claude.DangerouslySkipPermissions = runtimeCfg.DangerouslySkipPermissions
+	if err := os.MkdirAll(filepathDir(s.configPath), 0755); err != nil {
+		return err
+	}
+	return config.Save(s.configPath, cfg)
+}
+
+func filepathDir(path string) string {
+	return filepath.Dir(path)
+}
+
+func maskSecret(secret string) string {
+	secret = strings.TrimSpace(secret)
+	if secret == "" {
+		return ""
+	}
+	if len(secret) <= 8 {
+		return "********"
+	}
+	return secret[:4] + "..." + secret[len(secret)-4:]
 }
 
 // handleReview handles POST /api/sessions/{id}/review
@@ -527,6 +633,19 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleSessionConsoleEvents returns durable console events for a session.
+func (s *Server) handleSessionConsoleEvents(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	afterSeq, _ := strconv.ParseInt(r.URL.Query().Get("after_seq"), 10, 64)
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	events, err := s.sessMgr.ListConsoleEvents(id, afterSeq, limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+}
+
 // handleSessionWS handles WebSocket connections for terminal I/O
 func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -572,7 +691,7 @@ func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
 		if json.Unmarshal(msg, &input) == nil {
 			switch input.Type {
 			case "input":
-				ag.SendInput(input.Data)
+				_ = s.sessMgr.SendInputWithSource(id, input.Data, "web")
 			case "resize":
 				ag.Resize(input.Rows, input.Cols)
 			}
@@ -598,6 +717,56 @@ func (s *Server) handleSessionEventsWS(w http.ResponseWriter, r *http.Request) {
 	defer unsubscribe()
 
 	for evt := range sub {
+		data, err := json.Marshal(evt)
+		if err != nil {
+			continue
+		}
+		if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
+			break
+		}
+	}
+}
+
+// handleSessionConsoleWS replays and streams durable console events for a session.
+func (s *Server) handleSessionConsoleWS(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	afterSeq, _ := strconv.ParseInt(r.URL.Query().Get("after_seq"), 10, 64)
+
+	upgrader := getEventUpgrader()
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Printf("WebSocket upgrade failed: %v", err)
+		return
+	}
+	defer conn.Close()
+
+	sub, unsubscribe, err := s.sessMgr.SubscribeConsoleEvents(id, 128)
+	if err != nil {
+		return
+	}
+	defer unsubscribe()
+
+	replay, err := s.sessMgr.ListConsoleEvents(id, afterSeq, 1000)
+	if err != nil {
+		return
+	}
+	for _, evt := range replay {
+		data, err := json.Marshal(evt)
+		if err != nil {
+			continue
+		}
+		if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
+			return
+		}
+		if evt.Seq > afterSeq {
+			afterSeq = evt.Seq
+		}
+	}
+
+	for evt := range sub {
+		if evt.Seq <= afterSeq {
+			continue
+		}
 		data, err := json.Marshal(evt)
 		if err != nil {
 			continue
@@ -881,6 +1050,9 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		RuntimeID   string          `json:"runtime_id"`
 		Title       string          `json:"title"`
 		Description string          `json:"description"`
+		Kind        string          `json:"kind"`
+		SkillID     string          `json:"skill_id"`
+		Input       string          `json:"input"`
 		Status      core.TaskStatus `json:"status"`
 		AgentType   core.AgentType  `json:"agent_type"`
 		SessionID   string          `json:"session_id"`
@@ -900,6 +1072,9 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		RuntimeID:   req.RuntimeID,
 		Title:       req.Title,
 		Description: req.Description,
+		Kind:        req.Kind,
+		SkillID:     req.SkillID,
+		Input:       req.Input,
 		Status:      req.Status,
 		AgentType:   req.AgentType,
 		SessionID:   req.SessionID,

@@ -68,7 +68,7 @@ func (b *Broker) RequestApproval(event hook.ApprovalEvent) (*core.ApprovalReques
 	req := &core.ApprovalRequest{
 		ID:             id,
 		SessionID:      event.SessionID,
-		AgentType:      core.AgentType("claude"), // Default, should be derived from session
+		AgentType:      deriveAgentType(b.store, event.SessionID),
 		Tool:           event.Tool,
 		Description:    event.Description,
 		Severity:       event.Severity,
@@ -96,6 +96,17 @@ func (b *Broker) RequestApproval(event hook.ApprovalEvent) (*core.ApprovalReques
 	go b.watchTimeout(id, expiresAt)
 
 	return req, nil
+}
+
+func deriveAgentType(store store.Store, sessionID string) core.AgentType {
+	if store == nil || sessionID == "" {
+		return core.AgentClaude
+	}
+	sess, err := store.GetSession(sessionID)
+	if err != nil || sess == nil || sess.AgentType == "" {
+		return core.AgentClaude
+	}
+	return sess.AgentType
 }
 
 // ResolveApproval processes a user's approval decision.

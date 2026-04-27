@@ -9,9 +9,17 @@ export interface Session {
   workspace: string;
   status: string;
   agent_session_id?: string;
+  approval_mode?: string;
+  model?: string;
   created_at: number;
   last_active_at: number;
   paused_at?: number | null;
+  runtime?: {
+    backend?: string;
+    agent_session_id?: string;
+    context_usage?: Record<string, unknown>;
+    rate_limits?: Record<string, unknown>;
+  };
 }
 
 export interface ApprovalRequest {
@@ -117,10 +125,18 @@ export interface GlobalEvent {
   [key: string]: unknown;
 }
 
-export interface StructuredEvent {
+export interface ConsoleEvent {
+  id: string;
+  session_id: string;
+  seq: number;
   type: string;
-  data?: unknown;
-  [key: string]: unknown;
+  source: string;
+  role?: string;
+  text?: string;
+  tool_name?: string;
+  status?: string;
+  metadata?: Record<string, unknown>;
+  created_at: number;
 }
 
 export interface AttachmentInput {
@@ -130,9 +146,18 @@ export interface AttachmentInput {
   data: string;
 }
 
+export interface ClaudeSettings {
+  base_url: string;
+  auth_token?: string;
+  auth_token_masked?: string;
+  has_auth_token: boolean;
+  disable_nonessential_traffic: boolean;
+  dangerously_skip_permissions: boolean;
+}
+
 // ─── Config ──────────────────────────────────────────────────────────
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080";
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || (typeof window !== "undefined" ? window.location.origin : "");
 
 // ─── Auth helpers ────────────────────────────────────────────────────
 
@@ -308,7 +333,7 @@ export function useSessions() {
   }, [fetchSessions]);
 
   useGlobalEvents((evt) => {
-    if (evt.type.startsWith("session_")) {
+    if (evt.type.startsWith("session_") || evt.type.startsWith("session.")) {
       fetchSessions();
     }
   });
@@ -332,15 +357,18 @@ export function useSessions() {
 
   const pauseSession = useCallback(async (id: string) => {
     await authFetch(`${API_BASE}/api/sessions/${id}/pause`, { method: "POST" });
-  }, []);
+    await fetchSessions();
+  }, [fetchSessions]);
 
   const resumeSession = useCallback(async (id: string) => {
     await authFetch(`${API_BASE}/api/sessions/${id}/resume`, { method: "POST" });
-  }, []);
+    await fetchSessions();
+  }, [fetchSessions]);
 
   const stopSession = useCallback(async (id: string) => {
     await authFetch(`${API_BASE}/api/sessions/${id}`, { method: "DELETE" });
-  }, []);
+    await fetchSessions();
+  }, [fetchSessions]);
 
   return {
     sessions,
@@ -358,7 +386,7 @@ export function useSessions() {
 export function useSessionDetail(id: string | null) {
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState(true);
-  const [events, setEvents] = useState<StructuredEvent[]>([]);
+  const [consoleEvents, setConsoleEvents] = useState<ConsoleEvent[]>([]);
 
   const fetchSession = useCallback(async () => {
     if (!id) { setSession(null); setLoading(false); return; }
@@ -372,32 +400,38 @@ export function useSessionDetail(id: string | null) {
     }
   }, [id]);
 
+  // Durable console stream: replay persisted events, then stream realtime updates.
   useEffect(() => {
-    fetchSession();
-  }, [fetchSession]);
-
-  useGlobalEvents((evt) => {
-    if (evt.type.startsWith("session_") && evt.session_id === id) {
-      fetchSession();
-    }
-  });
-
-  // Structured event stream
-  useEffect(() => {
-    if (!id) { setEvents([]); return; }
+    if (!id) { setConsoleEvents([]); return; }
 
     let mounted = true;
     let ws: WebSocket | null = null;
     let backoff = 1000;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastSeq = 0;
+
+    async function loadInitial() {
+      try {
+        const res = await authFetch(`${API_BASE}/api/sessions/${id}/console-events?limit=500`);
+        if (!res.ok || !mounted) return;
+        const data = await res.json();
+        const items = (data.events || []) as ConsoleEvent[];
+        setConsoleEvents(items);
+        lastSeq = items.reduce((max, evt) => Math.max(max, evt.seq || 0), 0);
+      } catch {}
+    }
 
     function connect() {
-      ws = new WebSocket(wsUrlWithAuth(`/ws/session-events/${id}`));
+      ws = new WebSocket(wsUrlWithAuth(`/ws/session-console/${id}?after_seq=${lastSeq}`));
       ws.onmessage = (e) => {
         if (!mounted) return;
         try {
-          const evt = JSON.parse(e.data);
-          setEvents((prev) => [...prev.slice(-199), evt]);
+          const evt = JSON.parse(e.data) as ConsoleEvent;
+          lastSeq = Math.max(lastSeq, evt.seq || 0);
+          setConsoleEvents((prev) => {
+            if (prev.some((item) => item.id === evt.id || item.seq === evt.seq)) return prev;
+            return [...prev.slice(-499), evt];
+          });
         } catch {}
       };
       ws.onopen = () => { backoff = 1000; };
@@ -409,7 +443,9 @@ export function useSessionDetail(id: string | null) {
       };
     }
 
-    connect();
+    loadInitial().finally(() => {
+      if (mounted) connect();
+    });
 
     return () => {
       mounted = false;
@@ -417,6 +453,16 @@ export function useSessionDetail(id: string | null) {
       ws?.close();
     };
   }, [id]);
+
+  useEffect(() => {
+    fetchSession();
+  }, [fetchSession]);
+
+  useGlobalEvents((evt) => {
+    if ((evt.type.startsWith("session_") || evt.type.startsWith("session.")) && evt.session_id === id) {
+      fetchSession();
+    }
+  });
 
   const sendInput = useCallback(async (input: string, attachments?: AttachmentInput[]) => {
     if (!id) return;
@@ -446,7 +492,7 @@ export function useSessionDetail(id: string | null) {
     });
   }, [id]);
 
-  return { session, loading, events, sendInput, setMode, review, refresh: fetchSession };
+  return { session, loading, consoleEvents, sendInput, setMode, review, refresh: fetchSession };
 }
 
 // ─── Approvals ───────────────────────────────────────────────────────
@@ -487,78 +533,56 @@ export function useApprovals() {
   return { approvals, approve, reject, refresh: fetchApprovals };
 }
 
+// ─── Claude Settings ────────────────────────────────────────────────
+
+export function useClaudeSettings() {
+  const [settings, setSettings] = useState<ClaudeSettings | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const fetchSettings = useCallback(async () => {
+    try {
+      const res = await authFetch(`${API_BASE}/api/settings/claude`);
+      if (res.ok) {
+        setSettings(await res.json());
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchSettings();
+  }, [fetchSettings]);
+
+  const saveSettings = useCallback(async (input: {
+    base_url: string;
+    auth_token?: string;
+    update_auth_token: boolean;
+    disable_nonessential_traffic: boolean;
+    dangerously_skip_permissions: boolean;
+  }) => {
+    const res = await authFetch(`${API_BASE}/api/settings/claude`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    });
+    if (!res.ok) {
+      throw new Error(await res.text() || "Failed to save Claude settings");
+    }
+    const next = await res.json();
+    setSettings(next);
+    return next as ClaudeSettings;
+  }, []);
+
+  return { settings, loading, saveSettings, refresh: fetchSettings };
+}
+
 export function useSessionApprovals(sessionId: string | null) {
   const { approvals, approve, reject, refresh } = useApprovals();
   const filtered = sessionId
     ? approvals.filter((a) => a.session_id === sessionId)
     : approvals;
   return { approvals: filtered, approve, reject, refresh };
-}
-
-// ─── Terminal WebSocket ──────────────────────────────────────────────
-
-export function useTerminalWS(sessionId: string | null) {
-  const wsRef = useRef<WebSocket | null>(null);
-  const [connected, setConnected] = useState(false);
-  const backoffRef = useRef(1000);
-  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const connect = useCallback(() => {
-    if (!sessionId) return;
-
-    if (reconnectTimerRef.current) {
-      clearTimeout(reconnectTimerRef.current);
-      reconnectTimerRef.current = null;
-    }
-
-    const ws = new WebSocket(wsUrlWithAuth(`/ws/session/${sessionId}`));
-
-    ws.onopen = () => {
-      setConnected(true);
-      backoffRef.current = 1000;
-    };
-
-    ws.onclose = () => {
-      setConnected(false);
-      const delay = backoffRef.current;
-      backoffRef.current = Math.min(backoffRef.current * 2, 30000);
-      reconnectTimerRef.current = setTimeout(() => {
-        connect();
-      }, delay);
-    };
-
-    ws.onerror = () => {
-      // onclose will fire after onerror
-    };
-
-    wsRef.current = ws;
-    return ws;
-  }, [sessionId]);
-
-  const sendInput = useCallback((data: string) => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: "input", data }));
-    }
-  }, []);
-
-  const resize = useCallback((rows: number, cols: number) => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: "resize", rows, cols }));
-    }
-  }, []);
-
-  useEffect(() => {
-    const ws = connect();
-    return () => {
-      if (reconnectTimerRef.current) {
-        clearTimeout(reconnectTimerRef.current);
-      }
-      ws?.close();
-      wsRef.current = null;
-    };
-  }, [connect]);
-
-  return { connected, sendInput, resize, wsRef };
 }
 
 // ─── CRUD helper ─────────────────────────────────────────────────────

@@ -221,3 +221,34 @@ func TestGetPending(t *testing.T) {
 		t.Errorf("Expected 2 pending, got %d", len(pending))
 	}
 }
+
+func TestRequestApprovalDerivesAgentTypeFromSession(t *testing.T) {
+	dbPath := t.TempDir() + "/test.db"
+	s, _ := store.NewSQLiteStore(dbPath)
+	defer s.Close()
+
+	broker := NewBroker(Config{
+		Store:           s,
+		ApprovalTimeout: 5 * time.Minute,
+	})
+
+	s.SaveSession(&core.Session{
+		ID: "sess-agent-type", Name: "Test", AgentType: core.AgentCodex,
+		Workspace: "/tmp", Status: core.StatusIdle,
+		CreatedAt: time.Now().Unix(), LastActiveAt: time.Now().Unix(),
+	})
+
+	req, err := broker.RequestApproval(hook.ApprovalEvent{
+		SessionID:      "sess-agent-type",
+		Tool:           "bash",
+		Description:    "echo hi",
+		Severity:       core.SeverityLow,
+		IdempotencyKey: "agent-type-1",
+	})
+	if err != nil {
+		t.Fatalf("RequestApproval failed: %v", err)
+	}
+	if req.AgentType != core.AgentCodex {
+		t.Fatalf("AgentType = %q, want %q", req.AgentType, core.AgentCodex)
+	}
+}

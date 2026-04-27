@@ -52,16 +52,16 @@ function SessionCard({
           </span>
         </div>
 
-        <div className="flex items-center gap-4 text-[11px] text-zinc-500 dark:text-zinc-500 light:text-zinc-400 mb-3">
+        <div className="flex min-w-0 items-center gap-4 text-[11px] text-zinc-500 dark:text-zinc-500 light:text-zinc-400 mb-3">
           <span className="uppercase font-medium">{session.agent_type}</span>
           <span className="truncate font-mono">{session.workspace}</span>
         </div>
 
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-[11px] text-zinc-600 dark:text-zinc-600 light:text-zinc-400">
             活跃: {timeAgo(session.last_active_at)}
           </span>
-          <div className="flex gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity" onClick={(e) => e.preventDefault()}>
+          <div className="flex gap-1.5 opacity-100 transition-opacity md:opacity-0 md:group-hover:opacity-100" onClick={(e) => e.preventDefault()}>
             {session.status === "paused" ? (
               <button
                 onClick={() => onResume(session.id)}
@@ -112,10 +112,10 @@ export default function SessionsPage() {
   }
 
   return (
-    <div className="flex-1 overflow-auto p-6">
+    <div className="flex-1 overflow-auto p-4 sm:p-6">
       <div className="max-w-5xl mx-auto">
         {/* Header */}
-        <div className="flex items-center justify-between mb-6">
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between mb-6">
           <div>
             <h1 className="text-lg font-bold dark:text-zinc-100 light:text-zinc-900">会话</h1>
             <p className="text-xs text-zinc-500 mt-1">
@@ -124,14 +124,14 @@ export default function SessionsPage() {
           </div>
           <button
             onClick={() => setShowNewDialog(true)}
-            className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-sm font-medium transition-colors"
+            className="w-full px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-sm font-medium transition-colors sm:w-auto"
           >
             + 新建会话
           </button>
         </div>
 
         {/* Filter tabs */}
-        <div className="flex gap-1 mb-4 p-1 bg-zinc-900 dark:bg-zinc-900 light:bg-zinc-100 rounded-lg w-fit">
+        <div className="flex w-full gap-1 mb-4 overflow-x-auto p-1 bg-zinc-900 dark:bg-zinc-900 light:bg-zinc-100 rounded-lg sm:w-fit">
           {(["all", "active", "stopped"] as const).map((f) => (
             <button
               key={f}

@@ -23,9 +23,9 @@ type PreToolUsePayload struct {
 
 // NotificationPayload represents the payload from Claude Code's Notification hook.
 type NotificationPayload struct {
-	Title   string `json:"title"`
-	Message string `json:"message"`
-	Level   string `json:"level"`
+	Title     string `json:"title"`
+	Message   string `json:"message"`
+	Level     string `json:"level"`
 	SessionID string `json:"session_id"`
 }
 
@@ -78,7 +78,7 @@ type NotificationEvent struct {
 //   - "permissive": auto-approve everything
 func NewHandler(approvalCh chan<- ApprovalEvent, notifyCh chan<- NotificationEvent, approvalMode string) *Handler {
 	if approvalMode == "" {
-		approvalMode = "moderate"
+		approvalMode = "permissive"
 	}
 	return &Handler{
 		approvalCh:   approvalCh,
@@ -361,7 +361,7 @@ func isDangerousBashCommand(cmd string) bool {
 		"kill -9",
 		"chmod 777",
 		"chown",
-		":(){:|:&};:",  // fork bomb
+		":(){:|:&};:", // fork bomb
 		"> /dev/sd",
 		"| sh",
 		"| bash",

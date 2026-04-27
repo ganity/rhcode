@@ -11,7 +11,7 @@ zombie_timeout_mins = 15       # Agent stuck detection timeout (minutes)
 
 [approval]
 timeout_secs = 300             # Auto-reject approval after N seconds
-mode = "moderate"              # Default approval mode: strict / moderate / permissive
+mode = "permissive"            # Default approval mode: strict / moderate / permissive
 
 [telegram]
 token = ""                     # Bot token from @BotFather
@@ -24,10 +24,18 @@ enable_card = true             # Enable interactive approval cards
 
 [claude_code]
 default_model = ""             # Default model for Claude Code (empty = claude default)
+base_url = ""                  # ANTHROPIC_BASE_URL for Claude Code
+auth_token = ""                # ANTHROPIC_AUTH_TOKEN for Claude Code
+disable_nonessential_traffic = true   # CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+dangerously_skip_permissions = true   # Add --dangerously-skip-permissions
 
 [codex]
 default_model = ""             # Default model for Codex (empty = codex default)
 full_auto = false              # false = --yolo (unrestricted), true = --full-auto (sandboxed)
+backend = "exec_json"          # Codex backend: exec_json / app_server
+app_server_url = "stdio://"    # app_server transport endpoint
+codex_home = ""                # Optional CODEX_HOME override
+app_server_workspaces = []     # Optional workspaces that should force app_server
 
 [store]
 db_path = "rhcode.db"          # SQLite database path

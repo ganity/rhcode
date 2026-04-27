@@ -24,6 +24,11 @@ type Store interface {
 	SaveEvent(e *core.Event) error
 	ListEvents(limit int) ([]*core.Event, error)
 
+	// Console event persistence
+	SaveConsoleEvent(e *core.ConsoleEvent) error
+	ListConsoleEvents(sessionID string, afterSeq int64, limit int) ([]*core.ConsoleEvent, error)
+	NextConsoleSeq(sessionID string) (int64, error)
+
 	// Audit log
 	SaveAudit(entry *audit.Entry) error
 	ListAudit(filter audit.AuditFilter) ([]*audit.Entry, error)

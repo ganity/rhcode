@@ -6,32 +6,42 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/user/rhcode/internal/agent"
+	"github.com/user/rhcode/internal/approval"
 	"github.com/user/rhcode/internal/audit"
 	"github.com/user/rhcode/internal/core"
+	"github.com/user/rhcode/internal/hook"
 	runtimepkg "github.com/user/rhcode/internal/runtime"
 	clauderuntime "github.com/user/rhcode/internal/runtime/claude"
 	codexruntime "github.com/user/rhcode/internal/runtime/codex"
 	"github.com/user/rhcode/internal/store"
 )
 
+const (
+	shellCommandTimeout = 30 * time.Second
+	shellOutputLimit    = 64 * 1024
+)
+
 // Manager manages the lifecycle of coding sessions.
 type Manager struct {
-	mu         sync.RWMutex
-	store      store.Store
-	agents     map[string]agent.Agent
-	runtimes   map[string]runtimepkg.Session
-	eventSubs  map[string][]chan runtimepkg.Event
-	eventBufs  map[string][]runtimepkg.Event
-	sessions   map[string]*core.Session
-	hookBase   string
-	idleTime   time.Duration
-	zombieTime time.Duration
+	mu          sync.RWMutex
+	claudeCfgMu sync.RWMutex
+	store       store.Store
+	agents      map[string]agent.Agent
+	runtimes    map[string]runtimepkg.Session
+	eventSubs   map[string][]chan runtimepkg.Event
+	eventBufs   map[string][]runtimepkg.Event
+	consoleSubs map[string][]chan *core.ConsoleEvent
+	sessions    map[string]*core.Session
+	hookBase    string
+	idleTime    time.Duration
+	zombieTime  time.Duration
 	// onCrash is called when an agent process exits unexpectedly.
 	onCrash func(sessionID string, exitErr error)
 	// onOutput is called when an agent produces output (for Event Engine persistence).
@@ -41,46 +51,71 @@ type Manager struct {
 	// auditLogger records auditable actions.
 	auditLogger *audit.Logger
 	// customHooks holds paths to custom hook scripts from config.
-	customHooks        agent.HookScriptsConfig
-	defaultClaudeModel string
-	defaultCodexModel  string
+	customHooks         agent.HookScriptsConfig
+	defaultClaudeModel  string
+	defaultCodexModel   string
+	defaultApprovalMode string
+	claudeRuntimeCfg    core.ClaudeRuntimeConfig
+	codexRuntimeCfg     codexruntime.Config
+	approvalBroker      *approval.Broker
+	onApprovalResolved  func(sessionID string, idempotencyKey string, approved bool)
+}
+
+// RuntimeDiagnostics describes ephemeral runtime-side details that are useful for
+// observability but should not be persisted as part of the core session record.
+type RuntimeDiagnostics struct {
+	Backend        string         `json:"backend,omitempty"`
+	AgentSessionID string         `json:"agent_session_id,omitempty"`
+	ContextUsage   map[string]any `json:"context_usage,omitempty"`
+	RateLimits     map[string]any `json:"rate_limits,omitempty"`
 }
 
 // Config holds session manager configuration.
 type Config struct {
-	Store              store.Store
-	PTyMgr             any
-	HookBase           string
-	IdleTimeout        time.Duration
-	ZombieTimeout      time.Duration
-	OnCrash            func(sessionID string, exitErr error)
-	OnOutput           func(sessionID string, data []byte)
-	OnStatusChange     func(sessionID string, newStatus core.SessionStatus)
-	AuditLogger        *audit.Logger
-	CustomHooks        agent.HookScriptsConfig
-	DefaultClaudeModel string
-	DefaultCodexModel  string
+	Store               store.Store
+	PTyMgr              any
+	HookBase            string
+	IdleTimeout         time.Duration
+	ZombieTimeout       time.Duration
+	OnCrash             func(sessionID string, exitErr error)
+	OnOutput            func(sessionID string, data []byte)
+	OnStatusChange      func(sessionID string, newStatus core.SessionStatus)
+	AuditLogger         *audit.Logger
+	CustomHooks         agent.HookScriptsConfig
+	DefaultClaudeModel  string
+	DefaultCodexModel   string
+	DefaultApprovalMode string
+	ClaudeRuntimeConfig core.ClaudeRuntimeConfig
+	CodexRuntimeConfig  codexruntime.Config
+	ApprovalBroker      *approval.Broker
+	OnApprovalResolved  func(sessionID string, idempotencyKey string, approved bool)
 }
 
 // NewManager creates a new session manager.
 func NewManager(cfg Config) *Manager {
 	return &Manager{
-		store:              cfg.Store,
-		agents:             make(map[string]agent.Agent),
-		runtimes:           make(map[string]runtimepkg.Session),
-		eventSubs:          make(map[string][]chan runtimepkg.Event),
-		eventBufs:          make(map[string][]runtimepkg.Event),
-		sessions:           make(map[string]*core.Session),
-		hookBase:           cfg.HookBase,
-		idleTime:           cfg.IdleTimeout,
-		zombieTime:         cfg.ZombieTimeout,
-		onCrash:            cfg.OnCrash,
-		onOutput:           cfg.OnOutput,
-		onStatusChange:     cfg.OnStatusChange,
-		auditLogger:        cfg.AuditLogger,
-		customHooks:        cfg.CustomHooks,
-		defaultClaudeModel: cfg.DefaultClaudeModel,
-		defaultCodexModel:  cfg.DefaultCodexModel,
+		store:               cfg.Store,
+		agents:              make(map[string]agent.Agent),
+		runtimes:            make(map[string]runtimepkg.Session),
+		eventSubs:           make(map[string][]chan runtimepkg.Event),
+		eventBufs:           make(map[string][]runtimepkg.Event),
+		consoleSubs:         make(map[string][]chan *core.ConsoleEvent),
+		sessions:            make(map[string]*core.Session),
+		hookBase:            cfg.HookBase,
+		idleTime:            cfg.IdleTimeout,
+		zombieTime:          cfg.ZombieTimeout,
+		onCrash:             cfg.OnCrash,
+		onOutput:            cfg.OnOutput,
+		onStatusChange:      cfg.OnStatusChange,
+		auditLogger:         cfg.AuditLogger,
+		customHooks:         cfg.CustomHooks,
+		defaultClaudeModel:  cfg.DefaultClaudeModel,
+		defaultCodexModel:   cfg.DefaultCodexModel,
+		defaultApprovalMode: defaultApprovalMode(cfg.DefaultApprovalMode),
+		claudeRuntimeCfg:    cfg.ClaudeRuntimeConfig,
+		codexRuntimeCfg:     cfg.CodexRuntimeConfig,
+		approvalBroker:      cfg.ApprovalBroker,
+		onApprovalResolved:  cfg.OnApprovalResolved,
 	}
 }
 
@@ -108,13 +143,14 @@ func (m *Manager) CreateSession(name string, agentType core.AgentType, workspace
 		Name:         name,
 		AgentType:    agentType,
 		Workspace:    workspace,
+		ApprovalMode: m.defaultApprovalMode,
 		Model:        m.defaultModelForAgent(agentType),
 		Status:       core.StatusStarting,
 		CreatedAt:    now,
 		LastActiveAt: now,
 	}
 
-	rt, ag, err := m.newSessionRuntime(id, agentType, workspace, sess.Model, "")
+	rt, ag, err := m.newSessionRuntime(id, agentType, workspace, sess.Model, sess.ApprovalMode, sess.AgentSessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -136,6 +172,15 @@ func (m *Manager) CreateSession(name string, agentType core.AgentType, workspace
 	return sess, nil
 }
 
+func defaultApprovalMode(mode string) string {
+	switch mode {
+	case "strict", "moderate", "permissive":
+		return mode
+	default:
+		return "permissive"
+	}
+}
+
 // GetSession retrieves a session by ID.
 func (m *Manager) GetSession(id string) (*core.Session, error) {
 	m.mu.RLock()
@@ -146,6 +191,37 @@ func (m *Manager) GetSession(id string) (*core.Session, error) {
 		return nil, fmt.Errorf("session %s not found", id)
 	}
 	return sess, nil
+}
+
+// GetRuntimeDiagnostics returns best-effort runtime-side diagnostics for a session.
+func (m *Manager) GetRuntimeDiagnostics(id string) RuntimeDiagnostics {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	diag := RuntimeDiagnostics{}
+	sess, ok := m.sessions[id]
+	if ok && strings.TrimSpace(sess.AgentSessionID) != "" {
+		diag.AgentSessionID = strings.TrimSpace(sess.AgentSessionID)
+	}
+
+	rt, ok := m.runtimes[id]
+	if !ok || rt == nil {
+		return diag
+	}
+	if agentSessionID := strings.TrimSpace(rt.AgentSessionID()); agentSessionID != "" {
+		diag.AgentSessionID = agentSessionID
+	}
+	switch typed := rt.(type) {
+	case *codexruntime.Session:
+		diag.Backend = strings.TrimSpace(typed.BackendName())
+		if usage := typed.ContextUsage(); len(usage) > 0 {
+			diag.ContextUsage = usage
+		}
+		if limits := typed.RateLimits(); len(limits) > 0 {
+			diag.RateLimits = limits
+		}
+	}
+	return diag
 }
 
 // ListSessions returns all sessions.
@@ -192,6 +268,13 @@ func (m *Manager) PauseSession(id string) error {
 	if m.auditLogger != nil {
 		m.auditLogger.Log(audit.ActionSessionPause, id, "system", fmt.Sprintf("Paused session '%s'", sess.Name), "")
 	}
+	go m.PublishConsoleEvent(&core.ConsoleEvent{
+		SessionID: id,
+		Type:      "session.control",
+		Source:    "system",
+		Role:      "system",
+		Text:      "Session paused",
+	})
 	return nil
 }
 
@@ -208,7 +291,7 @@ func (m *Manager) ResumeSession(id string) error {
 		return fmt.Errorf("session %s is not paused (status: %s)", id, sess.Status)
 	}
 
-	rt, ag, err := m.newSessionRuntime(id, sess.AgentType, sess.Workspace, sess.Model, sess.ApprovalMode)
+	rt, ag, err := m.newSessionRuntime(id, sess.AgentType, sess.Workspace, sess.Model, sess.ApprovalMode, sess.AgentSessionID)
 	if err != nil {
 		return err
 	}
@@ -227,6 +310,13 @@ func (m *Manager) ResumeSession(id string) error {
 	if m.auditLogger != nil {
 		m.auditLogger.Log(audit.ActionSessionResume, id, "system", fmt.Sprintf("Resumed session '%s'", sess.Name), "")
 	}
+	go m.PublishConsoleEvent(&core.ConsoleEvent{
+		SessionID: id,
+		Type:      "session.control",
+		Source:    "system",
+		Role:      "system",
+		Text:      "Session resumed",
+	})
 	return nil
 }
 
@@ -263,16 +353,35 @@ func (m *Manager) StopSession(id string) error {
 	if m.auditLogger != nil && sess != nil {
 		m.auditLogger.Log(audit.ActionSessionStop, id, "system", fmt.Sprintf("Stopped session '%s'", sess.Name), "")
 	}
+	if sess != nil {
+		go m.PublishConsoleEvent(&core.ConsoleEvent{
+			SessionID: id,
+			Type:      "session.control",
+			Source:    "system",
+			Role:      "system",
+			Text:      "Session stopped",
+		})
+	}
 	return nil
 }
 
 // SendInput sends user input to a session runtime.
 func (m *Manager) SendInput(id string, input string) error {
-	return m.SendInputWithAttachments(id, input, nil)
+	return m.SendInputWithSource(id, input, "unknown")
+}
+
+// SendInputWithSource sends user input and records the visible input source.
+func (m *Manager) SendInputWithSource(id string, input string, source string) error {
+	return m.SendInputWithAttachmentsAndSource(id, input, nil, source)
 }
 
 // SendInputWithAttachments sends user input and optional attachments to a session runtime.
 func (m *Manager) SendInputWithAttachments(id string, input string, attachments []core.Attachment) error {
+	return m.SendInputWithAttachmentsAndSource(id, input, attachments, "unknown")
+}
+
+// SendInputWithAttachmentsAndSource sends user input and optional attachments with a visible source.
+func (m *Manager) SendInputWithAttachmentsAndSource(id string, input string, attachments []core.Attachment, source string) error {
 	m.mu.RLock()
 	sess, sessOk := m.sessions[id]
 	ag, agOk := m.agents[id]
@@ -291,16 +400,171 @@ func (m *Manager) SendInputWithAttachments(id string, input string, attachments 
 		rt, rtOk = m.runtimes[id]
 		m.mu.RUnlock()
 	}
+	if len(attachments) == 0 {
+		if shellCmd, ok := parseShellCommand(input); ok {
+			return m.runShellCommand(sess, shellCmd, source)
+		}
+	}
 	if len(attachments) > 0 {
 		if !rtOk || rt == nil {
 			return fmt.Errorf("runtime for session %s not available", id)
 		}
-		return rt.SendWithAttachments(strings.TrimRight(input, "\n"), attachments)
+		if err := rt.SendWithAttachments(strings.TrimRight(input, "\n"), attachments); err != nil {
+			return err
+		}
+		m.publishUserInputConsoleEvent(id, input, source, len(attachments))
+		return nil
 	}
 	if !agOk || ag == nil {
 		return fmt.Errorf("agent for session %s not available", id)
 	}
-	return ag.SendInput(input)
+	if err := ag.SendInput(input); err != nil {
+		return err
+	}
+	m.publishUserInputConsoleEvent(id, input, source, 0)
+	return nil
+}
+
+func parseShellCommand(input string) (string, bool) {
+	trimmed := strings.TrimSpace(input)
+	if !strings.HasPrefix(trimmed, "!") {
+		return "", false
+	}
+	cmd := strings.TrimSpace(strings.TrimPrefix(trimmed, "!"))
+	if cmd == "" {
+		return "", false
+	}
+	return cmd, true
+}
+
+func (m *Manager) runShellCommand(sess *core.Session, command string, source string) error {
+	if sess == nil {
+		return fmt.Errorf("session is nil")
+	}
+
+	m.publishUserInputConsoleEvent(sess.ID, "!"+command+"\n", source, 0)
+	toolUse := runtimepkg.Event{
+		SessionID: sess.ID,
+		Type:      runtimepkg.EventToolUse,
+		Timestamp: time.Now(),
+		ToolName:  "shell",
+		ToolInput: command,
+		Metadata:  map[string]any{"source": source, "workspace": sess.Workspace},
+	}
+	m.publishSyntheticRuntimeEvent(toolUse)
+	if consoleEvt := consoleEventFromRuntimeEvent(toolUse); consoleEvt != nil {
+		if _, err := m.PublishConsoleEvent(consoleEvt); err != nil {
+			return err
+		}
+	}
+
+	result, exitCode, execErr := executeShellCommand(sess.Workspace, command)
+	success := execErr == nil
+	status := "completed"
+	if !success {
+		status = "failed"
+	}
+
+	toolResult := runtimepkg.Event{
+		SessionID:    sess.ID,
+		Type:         runtimepkg.EventToolResult,
+		Timestamp:    time.Now(),
+		ToolName:     "shell",
+		ToolResult:   truncateConsoleText(result, shellOutputLimit),
+		ToolStatus:   status,
+		ToolExitCode: &exitCode,
+		ToolSuccess:  &success,
+		Metadata:     map[string]any{"source": source, "workspace": sess.Workspace},
+	}
+	m.publishSyntheticRuntimeEvent(toolResult)
+	if consoleEvt := consoleEventFromRuntimeEvent(toolResult); consoleEvt != nil {
+		if _, err := m.PublishConsoleEvent(consoleEvt); err != nil {
+			return err
+		}
+	}
+
+	if execErr != nil {
+		m.publishSyntheticRuntimeEvent(runtimepkg.Event{
+			SessionID: sess.ID,
+			Type:      runtimepkg.EventSessionError,
+			Timestamp: time.Now(),
+			Err:       fmt.Errorf("shell command failed: %w", execErr),
+			Metadata:  map[string]any{"source": source, "workspace": sess.Workspace, "shell_command": command},
+		})
+		return nil
+	}
+	m.publishSyntheticRuntimeEvent(runtimepkg.Event{
+		SessionID: sess.ID,
+		Type:      runtimepkg.EventSessionDone,
+		Timestamp: time.Now(),
+		Metadata:  map[string]any{"source": source, "workspace": sess.Workspace, "shell_command": command},
+	})
+	return nil
+}
+
+func executeShellCommand(workspace string, command string) (string, int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), shellCommandTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "bash", "-lc", command)
+	cmd.Dir = workspace
+	out, err := cmd.CombinedOutput()
+	output := string(out)
+	if ctx.Err() == context.DeadlineExceeded {
+		return appendShellMessage(output, fmt.Sprintf("command timed out after %s", shellCommandTimeout)), -1, ctx.Err()
+	}
+
+	exitCode := 0
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = -1
+		}
+		return appendShellMessage(output, fmt.Sprintf("exit code: %d", exitCode)), exitCode, err
+	}
+	return output, exitCode, nil
+}
+
+func appendShellMessage(output string, message string) string {
+	message = strings.TrimSpace(message)
+	if message == "" {
+		return output
+	}
+	output = strings.TrimRight(output, "\n")
+	if output == "" {
+		return message
+	}
+	return output + "\n" + message
+}
+
+func (m *Manager) publishSyntheticRuntimeEvent(evt runtimepkg.Event) {
+	if evt.SessionID == "" {
+		return
+	}
+	if evt.Timestamp.IsZero() {
+		evt.Timestamp = time.Now()
+	}
+	m.publishRuntimeEvent(evt)
+}
+
+func (m *Manager) publishUserInputConsoleEvent(sessionID string, input string, source string, attachments int) {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		source = "unknown"
+	}
+	meta := map[string]any{}
+	if attachments > 0 {
+		meta["attachments"] = attachments
+	}
+	_, _ = m.PublishConsoleEvent(&core.ConsoleEvent{
+		SessionID: sessionID,
+		Type:      "user.input",
+		Source:    source,
+		Role:      "user",
+		Text:      strings.TrimRight(input, "\n"),
+		Metadata:  meta,
+	})
 }
 
 // GetAgent returns the compatibility adapter for a session.
@@ -371,6 +635,79 @@ func (m *Manager) RecentRuntimeEvents(id string) []runtimepkg.Event {
 	return append([]runtimepkg.Event(nil), buf...)
 }
 
+// ListConsoleEvents returns durable console events for a session.
+func (m *Manager) ListConsoleEvents(id string, afterSeq int64, limit int) ([]*core.ConsoleEvent, error) {
+	return m.store.ListConsoleEvents(id, afterSeq, limit)
+}
+
+// SubscribeConsoleEvents subscribes to user-visible console events for a session.
+func (m *Manager) SubscribeConsoleEvents(id string, bufSize int) (<-chan *core.ConsoleEvent, func(), error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.sessions[id]; !ok {
+		return nil, nil, fmt.Errorf("session %s not found", id)
+	}
+	if bufSize <= 0 {
+		bufSize = 64
+	}
+	ch := make(chan *core.ConsoleEvent, bufSize)
+	m.consoleSubs[id] = append(m.consoleSubs[id], ch)
+	unsubscribe := func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		subs := m.consoleSubs[id]
+		for i, sub := range subs {
+			if sub == ch {
+				m.consoleSubs[id] = append(subs[:i], subs[i+1:]...)
+				close(ch)
+				break
+			}
+		}
+		if len(m.consoleSubs[id]) == 0 {
+			delete(m.consoleSubs, id)
+		}
+	}
+	return ch, unsubscribe, nil
+}
+
+// PublishConsoleEvent persists and broadcasts a console event.
+func (m *Manager) PublishConsoleEvent(evt *core.ConsoleEvent) (*core.ConsoleEvent, error) {
+	if evt == nil {
+		return nil, fmt.Errorf("console event is nil")
+	}
+	if evt.SessionID == "" {
+		return nil, fmt.Errorf("console event session id is empty")
+	}
+	if evt.ID == "" {
+		evt.ID = core.GenerateID("cev")
+	}
+	if evt.CreatedAt == 0 {
+		evt.CreatedAt = time.Now().Unix()
+	}
+	if evt.Seq <= 0 {
+		seq, err := m.store.NextConsoleSeq(evt.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		evt.Seq = seq
+	}
+	if err := m.store.SaveConsoleEvent(evt); err != nil {
+		return nil, err
+	}
+
+	m.mu.RLock()
+	subs := append([]chan *core.ConsoleEvent(nil), m.consoleSubs[evt.SessionID]...)
+	m.mu.RUnlock()
+	for _, sub := range subs {
+		select {
+		case sub <- evt:
+		default:
+			log.Printf("[SessionManager] console subscriber channel full, dropped event session=%s type=%s", evt.SessionID, evt.Type)
+		}
+	}
+	return evt, nil
+}
+
 // SeedRuntimeEventsForTest injects buffered runtime events for tests.
 func (m *Manager) SeedRuntimeEventsForTest(id string, events []runtimepkg.Event) {
 	m.mu.Lock()
@@ -396,6 +733,18 @@ func (m *Manager) GetPlatformActiveSession(platform string, userID string) (stri
 	return m.store.GetSessionBinding(platform, userID)
 }
 
+func (m *Manager) GetClaudeRuntimeConfig() core.ClaudeRuntimeConfig {
+	m.claudeCfgMu.RLock()
+	defer m.claudeCfgMu.RUnlock()
+	return m.claudeRuntimeCfg
+}
+
+func (m *Manager) SetClaudeRuntimeConfig(cfg core.ClaudeRuntimeConfig) {
+	m.claudeCfgMu.Lock()
+	defer m.claudeCfgMu.Unlock()
+	m.claudeRuntimeCfg = cfg
+}
+
 // SetApprovalMode sets the per-session approval mode override.
 func (m *Manager) SetApprovalMode(id string, mode string) error {
 	if mode != "strict" && mode != "moderate" && mode != "permissive" {
@@ -410,7 +759,7 @@ func (m *Manager) SetApprovalMode(id string, mode string) error {
 	}
 	prevMode := sess.ApprovalMode
 	sess.ApprovalMode = mode
-	requiresRestart := sess.AgentType == core.AgentCodex && (prevMode == "permissive") != (mode == "permissive") &&
+	requiresRestart := approvalModeAffectsRuntime(sess.AgentType, prevMode, mode) &&
 		sess.Status != core.StatusPaused && sess.Status != core.StatusStopped
 	oldAg := m.agents[id]
 	oldRt := m.runtimes[id]
@@ -428,6 +777,14 @@ func (m *Manager) SetApprovalMode(id string, mode string) error {
 	m.mu.Unlock()
 
 	if !requiresRestart {
+		_, _ = m.PublishConsoleEvent(&core.ConsoleEvent{
+			SessionID: id,
+			Type:      "session.control",
+			Source:    "system",
+			Role:      "system",
+			Text:      fmt.Sprintf("Approval mode changed to %s", mode),
+			Metadata:  map[string]any{"mode": mode},
+		})
 		return nil
 	}
 	if oldAg != nil {
@@ -436,17 +793,43 @@ func (m *Manager) SetApprovalMode(id string, mode string) error {
 	if oldRt != nil {
 		_ = oldRt.Close()
 	}
-	rt, ag, err := m.newSessionRuntime(id, sess.AgentType, sess.Workspace, sess.Model, sess.ApprovalMode)
+	rt, ag, err := m.newSessionRuntime(id, sess.AgentType, sess.Workspace, sess.Model, sess.ApprovalMode, sess.AgentSessionID)
 	if err != nil {
 		return err
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	sess.Status = core.StatusIdle
 	sess.LastActiveAt = time.Now().Unix()
 	m.runtimes[id] = rt
 	m.agents[id] = ag
-	return m.store.SaveSession(sess)
+	if err := m.store.SaveSession(sess); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	m.mu.Unlock()
+	_, _ = m.PublishConsoleEvent(&core.ConsoleEvent{
+		SessionID: id,
+		Type:      "session.control",
+		Source:    "system",
+		Role:      "system",
+		Text:      fmt.Sprintf("Approval mode changed to %s; runtime restarted", mode),
+		Metadata: map[string]any{
+			"mode":              mode,
+			"runtime_restarted": true,
+			"resume_attempted":  strings.TrimSpace(sess.AgentSessionID) != "",
+			"agent_session_id":  sess.AgentSessionID,
+		},
+	})
+	return nil
+}
+
+func approvalModeAffectsRuntime(agentType core.AgentType, prevMode string, nextMode string) bool {
+	switch agentType {
+	case core.AgentClaude, core.AgentCodex:
+		return (prevMode == "permissive") != (nextMode == "permissive")
+	default:
+		return false
+	}
 }
 
 // ReviewCode runs a temporary structured runtime review session.
@@ -473,7 +856,7 @@ func (m *Manager) ReviewCode(sessionID string, reviewerAgentType core.AgentType)
 	}
 
 	reviewID := "review-" + generateID()
-	rt, _, err := m.newSessionRuntime(reviewID, reviewerAgentType, sess.Workspace, m.defaultModelForAgent(reviewerAgentType), "strict")
+	rt, _, err := m.newSessionRuntime(reviewID, reviewerAgentType, sess.Workspace, m.defaultModelForAgent(reviewerAgentType), "strict", "")
 	if err != nil {
 		return "", err
 	}
@@ -549,13 +932,15 @@ func (m *Manager) RestoreSessions() error {
 	return nil
 }
 
-func (m *Manager) newSessionRuntime(id string, agentType core.AgentType, workspace string, model string, approvalMode string) (runtimepkg.Session, agent.Agent, error) {
+func (m *Manager) newSessionRuntime(id string, agentType core.AgentType, workspace string, model string, approvalMode string, resumeID string) (runtimepkg.Session, agent.Agent, error) {
 	var rt runtimepkg.Session
 	switch agentType {
 	case core.AgentClaude:
-		rt = clauderuntime.New(workspace, model, id)
+		cfg := m.GetClaudeRuntimeConfig()
+		cfg.DangerouslySkipPermissions = approvalMode == "permissive"
+		rt = clauderuntime.New(workspace, model, id, cfg, resumeID)
 	case core.AgentCodex:
-		rt = codexruntime.New(workspace, model, id, approvalMode == "permissive")
+		rt = codexruntime.New(workspace, model, id, approvalMode == "permissive", m.codexRuntimeCfg, resumeID)
 	default:
 		return nil, nil, fmt.Errorf("unsupported agent type: %s", agentType)
 	}
@@ -664,18 +1049,35 @@ func (m *Manager) SetSessionModel(id string, model string) error {
 		_ = oldRt.Close()
 	}
 
-	rt, ag, err := m.newSessionRuntime(id, sess.AgentType, sess.Workspace, sess.Model, sess.ApprovalMode)
+	rt, ag, err := m.newSessionRuntime(id, sess.AgentType, sess.Workspace, sess.Model, sess.ApprovalMode, sess.AgentSessionID)
 	if err != nil {
 		return err
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	sess.Status = core.StatusIdle
 	sess.LastActiveAt = time.Now().Unix()
 	m.runtimes[id] = rt
 	m.agents[id] = ag
-	return m.store.SaveSession(sess)
+	if err := m.store.SaveSession(sess); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	m.mu.Unlock()
+	_, _ = m.PublishConsoleEvent(&core.ConsoleEvent{
+		SessionID: id,
+		Type:      "session.control",
+		Source:    "system",
+		Role:      "system",
+		Text:      fmt.Sprintf("Model changed to %s; runtime restarted", sess.Model),
+		Metadata: map[string]any{
+			"model":             sess.Model,
+			"runtime_restarted": true,
+			"resume_attempted":  strings.TrimSpace(sess.AgentSessionID) != "",
+			"agent_session_id":  sess.AgentSessionID,
+		},
+	})
+	return nil
 }
 
 func (m *Manager) GetDefaultModelForAgent(agentType core.AgentType) string {
@@ -685,14 +1087,23 @@ func (m *Manager) GetDefaultModelForAgent(agentType core.AgentType) string {
 func (m *Manager) forwardRuntimeEvents(rt runtimepkg.Session) {
 	for evt := range rt.Events() {
 		log.Printf("[SessionManager] runtime event session=%s type=%s text=%q", evt.SessionID, evt.Type, truncateForSessionLog(evt.Text, 200))
+		m.syncRuntimeSessionIdentity(evt.SessionID, rt)
 		m.mu.RLock()
 		ag := m.agents[evt.SessionID]
 		m.mu.RUnlock()
 		if ra, ok := ag.(*agent.RuntimeAdapter); ok {
 			ra.HandleRuntimeEvent(evt)
 		}
+		if consoleEvt := consoleEventFromRuntimeEvent(evt); consoleEvt != nil {
+			if _, err := m.PublishConsoleEvent(consoleEvt); err != nil {
+				log.Printf("[SessionManager] save console event failed session=%s type=%s err=%v", evt.SessionID, evt.Type, err)
+			}
+		}
 		m.publishRuntimeEvent(evt)
 		m.applyRuntimeStatus(evt)
+		if evt.Type == runtimepkg.EventPermissionRequest {
+			m.handleRuntimePermissionRequest(rt, evt)
+		}
 		switch evt.Type {
 		case runtimepkg.EventAssistantText:
 			if m.onOutput != nil {
@@ -716,6 +1127,179 @@ func (m *Manager) forwardRuntimeEvents(rt runtimepkg.Session) {
 			}
 		}
 	}
+}
+
+func (m *Manager) syncRuntimeSessionIdentity(sessionID string, rt runtimepkg.Session) {
+	agentSessionID := strings.TrimSpace(rt.AgentSessionID())
+	if agentSessionID == "" {
+		return
+	}
+	m.mu.RLock()
+	sess := m.sessions[sessionID]
+	m.mu.RUnlock()
+	if sess == nil || strings.TrimSpace(sess.AgentSessionID) == agentSessionID {
+		return
+	}
+	sess.AgentSessionID = agentSessionID
+	if err := m.store.SaveSession(sess); err != nil {
+		log.Printf("[SessionManager] failed to persist agent session id session=%s agent_session_id=%s err=%v", sessionID, agentSessionID, err)
+	}
+}
+
+func (m *Manager) handleRuntimePermissionRequest(rt runtimepkg.Session, evt runtimepkg.Event) {
+	if m.approvalBroker == nil {
+		log.Printf("[SessionManager] runtime permission request dropped: approval broker not configured session=%s permission_id=%s", evt.SessionID, evt.PermissionID)
+		return
+	}
+
+	description := strings.TrimSpace(evt.PermissionText)
+	if description == "" {
+		description = summarizeRuntimePermissionDescription(evt)
+	}
+	idempotencyKey := strings.TrimSpace(evt.PermissionID)
+	if idempotencyKey == "" {
+		idempotencyKey = fmt.Sprintf("runtime:%s:%s:%d", evt.SessionID, evt.ToolName, evt.Timestamp.UnixNano())
+	}
+
+	req, err := m.approvalBroker.RequestApproval(hook.ApprovalEvent{
+		SessionID:      evt.SessionID,
+		Tool:           evt.ToolName,
+		Description:    description,
+		Severity:       classifyRuntimePermissionSeverity(evt),
+		IdempotencyKey: idempotencyKey,
+	})
+	if err != nil {
+		log.Printf("[SessionManager] failed to create approval from runtime permission request session=%s permission_id=%s err=%v", evt.SessionID, evt.PermissionID, err)
+		return
+	}
+	if m.onApprovalResolved == nil {
+		log.Printf("[SessionManager] runtime approval created without resolver session=%s approval=%s", evt.SessionID, req.ID)
+		return
+	}
+
+	go m.waitForRuntimeApprovalResolution(rt, req, evt.PermissionID)
+}
+
+func (m *Manager) waitForRuntimeApprovalResolution(rt runtimepkg.Session, req *core.ApprovalRequest, requestID string) {
+	for {
+		time.Sleep(200 * time.Millisecond)
+		current, err := m.approvalBroker.GetApproval(req.ID)
+		if err != nil || current == nil {
+			return
+		}
+		switch current.Status {
+		case core.ApprovalPending:
+			continue
+		case core.ApprovalApproved, core.ApprovalRejected, core.ApprovalExpired:
+			approved := current.Status == core.ApprovalApproved
+			if err := rt.ResolvePermissionRequest(requestID, approved); err != nil {
+				log.Printf("[SessionManager] failed to resolve runtime permission request session=%s approval=%s request_id=%s err=%v", req.SessionID, req.ID, requestID, err)
+			}
+			if m.onApprovalResolved != nil {
+				m.onApprovalResolved(req.SessionID, req.IdempotencyKey, approved)
+			}
+			return
+		default:
+			return
+		}
+	}
+}
+
+func summarizeRuntimePermissionDescription(evt runtimepkg.Event) string {
+	if strings.TrimSpace(evt.ToolName) == "" {
+		return strings.TrimSpace(evt.ToolInput)
+	}
+	if strings.TrimSpace(evt.ToolInput) == "" {
+		return strings.TrimSpace(evt.ToolName)
+	}
+	return strings.TrimSpace(evt.ToolName) + ": " + strings.TrimSpace(evt.ToolInput)
+}
+
+func classifyRuntimePermissionSeverity(evt runtimepkg.Event) core.Severity {
+	tool := strings.ToLower(strings.TrimSpace(evt.ToolName))
+	input := strings.ToLower(strings.TrimSpace(evt.ToolInput))
+	switch {
+	case tool == "bash" && (strings.Contains(input, "rm -rf") || strings.Contains(input, "mkfs") || strings.Contains(input, "dd ")):
+		return core.SeverityHigh
+	case tool == "bash":
+		return core.SeverityMedium
+	default:
+		return core.SeverityMedium
+	}
+}
+
+func consoleEventFromRuntimeEvent(evt runtimepkg.Event) *core.ConsoleEvent {
+	ce := &core.ConsoleEvent{
+		SessionID: evt.SessionID,
+		Source:    "runtime",
+		CreatedAt: evt.Timestamp.Unix(),
+		Metadata:  evt.Metadata,
+	}
+	if ce.CreatedAt == 0 {
+		ce.CreatedAt = time.Now().Unix()
+	}
+	switch evt.Type {
+	case runtimepkg.EventAssistantText:
+		ce.Type = "assistant.text"
+		ce.Role = "assistant"
+		ce.Text = evt.Text
+	case runtimepkg.EventAssistantThinking:
+		ce.Type = "assistant.thinking"
+		ce.Role = "assistant"
+		ce.Text = evt.Text
+	case runtimepkg.EventToolUse:
+		ce.Type = "tool.use"
+		ce.Role = "tool"
+		ce.ToolName = evt.ToolName
+		ce.Text = evt.ToolInput
+	case runtimepkg.EventToolResult:
+		ce.Type = "tool.result"
+		ce.Role = "tool"
+		ce.ToolName = evt.ToolName
+		ce.Text = truncateConsoleText(evt.ToolResult, 64*1024)
+		ce.Status = evt.ToolStatus
+		if ce.Metadata == nil {
+			ce.Metadata = make(map[string]any)
+		}
+		if evt.ToolExitCode != nil {
+			ce.Metadata["exit_code"] = *evt.ToolExitCode
+		}
+		if evt.ToolSuccess != nil {
+			ce.Metadata["success"] = *evt.ToolSuccess
+		}
+	case runtimepkg.EventPermissionRequest:
+		ce.Type = "permission.request"
+		ce.Role = "system"
+		ce.ToolName = evt.ToolName
+		ce.Text = evt.PermissionText
+		if ce.Metadata == nil {
+			ce.Metadata = make(map[string]any)
+		}
+		ce.Metadata["permission_id"] = evt.PermissionID
+	case runtimepkg.EventPermissionResolved:
+		ce.Type = "permission.resolved"
+		ce.Role = "system"
+		ce.Text = evt.PermissionText
+	case runtimepkg.EventSessionDone:
+		ce.Type = "session.done"
+		ce.Role = "system"
+	case runtimepkg.EventSessionError:
+		ce.Type = "session.error"
+		ce.Role = "system"
+		if evt.Err != nil {
+			ce.Text = evt.Err.Error()
+		}
+	default:
+		return nil
+	}
+	return ce
+}
+
+func truncateConsoleText(text string, max int) string {
+	if max <= 0 || len(text) <= max {
+		return text
+	}
+	return text[:max] + "\n... (truncated)"
 }
 
 func truncateForSessionLog(s string, max int) string {

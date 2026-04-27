@@ -2,12 +2,16 @@ package claude
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"syscall"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +25,8 @@ type Session struct {
 	workDir   string
 	model     string
 	sessionID string
+	config    core.ClaudeRuntimeConfig
+	resumeID  string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -34,14 +40,21 @@ type Session struct {
 	agentID string
 }
 
-func New(workDir, model, sessionID string) *Session {
+func New(workDir, model, sessionID string, cfg core.ClaudeRuntimeConfig, resumeID ...string) *Session {
+	resume := ""
+	if len(resumeID) > 0 {
+		resume = strings.TrimSpace(resumeID[0])
+	}
 	return &Session{
 		workDir:   workDir,
 		model:     model,
 		sessionID: sessionID,
+		config:    cfg,
+		resumeID:  resume,
 		events:    make(chan runtime.Event, 64),
 		alive:     true,
 		status:    core.StatusStarting,
+		agentID:   resume,
 	}
 }
 
@@ -51,30 +64,17 @@ func (s *Session) Start(ctx context.Context) error {
 	}
 	s.ctx, s.cancel = context.WithCancel(ctx)
 
-	args := []string{
-		"--output-format", "stream-json",
-		"--input-format", "stream-json",
-		"--permission-prompt-tool", "stdio",
-		"--dangerously-skip-permissions",
-	}
-	if s.model != "" {
-		args = append(args, "--model", s.model)
-	}
-
-	cmd := exec.CommandContext(s.ctx, "claude", args...)
-	cmd.Dir = s.workDir
-
-	stdin, err := cmd.StdinPipe()
+	cmd, stdin, stdout, stderrBuf, err := s.startProcess(s.buildStartArgs())
 	if err != nil {
-		return fmt.Errorf("claude runtime stdin pipe: %w", err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return fmt.Errorf("claude runtime stdout pipe: %w", err)
-	}
-
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("claude runtime start: %w", err)
+		if s.resumeID != "" && isClaudeResumeFailure(err) {
+			s.publish(runtime.EventSessionError, fmt.Sprintf("Claude resume failed for %s, starting a fresh session", s.resumeID))
+			s.resumeID = ""
+			s.agentID = ""
+			cmd, stdin, stdout, stderrBuf, err = s.startProcess(s.buildStartArgs())
+		}
+		if err != nil {
+			return err
+		}
 	}
 
 	s.mu.Lock()
@@ -86,8 +86,84 @@ func (s *Session) Start(ctx context.Context) error {
 	s.publish(runtime.EventSessionStarted, "")
 	s.publish(runtime.EventSessionReady, "")
 
-	go s.readLoop(stdout)
+	go s.readLoop(cmd, stdout, &stderrBuf)
 	return nil
+}
+
+func (s *Session) startProcess(args []string) (*exec.Cmd, io.WriteCloser, io.ReadCloser, bytes.Buffer, error) {
+	cmd := exec.CommandContext(s.ctx, "claude", args...)
+	cmd.Dir = s.workDir
+	cmd.Env = s.commandEnv()
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, nil, nil, stderrBuf, fmt.Errorf("claude runtime stdin pipe: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, nil, nil, stderrBuf, fmt.Errorf("claude runtime stdout pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		msg := strings.TrimSpace(stderrBuf.String())
+		if msg != "" {
+			return nil, nil, nil, stderrBuf, fmt.Errorf("%s", msg)
+		}
+		return nil, nil, nil, stderrBuf, fmt.Errorf("claude runtime start: %w", err)
+	}
+	return cmd, stdin, stdout, stderrBuf, nil
+}
+
+func (s *Session) buildStartArgs() []string {
+	args := []string{
+		"--print",
+		"--verbose",
+		"--output-format", "stream-json",
+		"--input-format", "stream-json",
+		"--permission-prompt-tool", "stdio",
+	}
+	if s.resumeID != "" {
+		args = append(args, "--resume", s.resumeID)
+	}
+	if s.config.DangerouslySkipPermissions {
+		args = append(args, "--dangerously-skip-permissions")
+	}
+	if s.model != "" {
+		args = append(args, "--model", s.model)
+	}
+	return args
+}
+
+func isClaudeResumeFailure(err error) bool {
+	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	return strings.Contains(msg, "--resume requires a valid session id") ||
+		strings.Contains(msg, "does not match any session title")
+}
+
+func (s *Session) commandEnv() []string {
+	env := os.Environ()
+	if strings.TrimSpace(s.config.BaseURL) != "" {
+		env = append(env, "ANTHROPIC_BASE_URL="+strings.TrimSpace(s.config.BaseURL))
+	}
+	if token := strings.TrimSpace(s.config.AuthToken); token != "" {
+		// Claude CLI treats API keys and auth tokens differently:
+		// sk-* credentials must be exposed as ANTHROPIC_API_KEY, while
+		// oauth/session-style tokens belong in ANTHROPIC_AUTH_TOKEN.
+		if strings.HasPrefix(token, "sk-") {
+			env = append(env, "ANTHROPIC_API_KEY="+token)
+		} else {
+			env = append(env, "ANTHROPIC_AUTH_TOKEN="+token)
+		}
+	}
+	if s.config.DisableNonessentialTraffic {
+		env = append(env, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")
+	}
+	return env
+}
+
+func (s *Session) DangerouslySkipPermissionsEnabled() bool {
+	return s.config.DangerouslySkipPermissions
 }
 
 func (s *Session) Send(prompt string) error {
@@ -101,11 +177,6 @@ func (s *Session) SendWithAttachments(prompt string, attachments []core.Attachme
 	}
 	prompt = runtime.AppendFileAttachmentContext(prompt, materialized)
 
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if !s.alive || s.stdin == nil {
-		return fmt.Errorf("claude runtime session not running")
-	}
 	content := buildMessageContentBlocks(prompt, attachments)
 	payload := map[string]any{
 		"type":    "user",
@@ -115,9 +186,68 @@ func (s *Session) SendWithAttachments(prompt string, attachments []core.Attachme
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.alive || s.stdin == nil {
+		return fmt.Errorf("claude runtime session not running")
+	}
 	if _, err := s.stdin.Write(append(b, '\n')); err != nil {
+		s.alive = false
+		s.status = core.StatusError
+		s.stdin = nil
+		if isBrokenPipe(err) {
+			return fmt.Errorf("claude runtime session exited before it could receive input; check Claude CLI startup/auth/config: %w", err)
+		}
+		return fmt.Errorf("claude runtime session exited before it could receive input: %w", err)
+	}
+	s.status = core.StatusWorking
+	return nil
+}
+
+func (s *Session) ResolvePermissionRequest(requestID string, approved bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.alive || s.stdin == nil {
+		return fmt.Errorf("claude runtime session not running")
+	}
+	requestID = strings.TrimSpace(requestID)
+	if requestID == "" {
+		return fmt.Errorf("missing permission request id")
+	}
+
+	responsePayload := map[string]any{
+		"behavior": "deny",
+		"message":  "Permission denied by rhcode",
+	}
+	if approved {
+		responsePayload = map[string]any{
+			"behavior":     "allow",
+			"updatedInput": map[string]any{},
+		}
+	}
+
+	envelope := map[string]any{
+		"type": "control_response",
+		"response": map[string]any{
+			"subtype":    "success",
+			"request_id": requestID,
+			"response":   responsePayload,
+		},
+	}
+	b, err := json.Marshal(envelope)
+	if err != nil {
 		return err
 	}
+	if _, err := s.stdin.Write(append(b, '\n')); err != nil {
+		s.alive = false
+		s.status = core.StatusError
+		s.stdin = nil
+		if isBrokenPipe(err) {
+			return fmt.Errorf("claude runtime session exited before it could receive permission response: %w", err)
+		}
+		return fmt.Errorf("claude runtime failed to send permission response: %w", err)
+	}
+	s.publish(runtime.EventPermissionResolved, permissionDecisionText(approved))
 	s.status = core.StatusWorking
 	return nil
 }
@@ -227,12 +357,21 @@ func (s *Session) CurrentStatus() core.SessionStatus {
 	return s.status
 }
 
-func (s *Session) readLoop(stdout io.ReadCloser) {
+func (s *Session) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer) {
 	defer func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.status != core.StatusStopped && s.status != core.StatusError {
-			s.status = core.StatusIdle
+		if err := cmd.Wait(); err != nil {
+			if !s.isStopped() {
+				msg := strings.TrimSpace(stderrBuf.String())
+				if msg == "" {
+					msg = err.Error()
+				}
+				s.publishErr(runtime.EventSessionError, fmt.Errorf("%s", msg))
+				s.markExited(core.StatusError)
+			}
+			return
+		}
+		if !s.isStopped() {
+			s.markExited(core.StatusStopped)
 		}
 	}()
 
@@ -255,6 +394,27 @@ func (s *Session) readLoop(stdout io.ReadCloser) {
 		s.status = core.StatusError
 		s.mu.Unlock()
 	}
+}
+
+func (s *Session) isStopped() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.status == core.StatusStopped
+}
+
+func (s *Session) markExited(status core.SessionStatus) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.status == core.StatusStopped {
+		return
+	}
+	s.alive = false
+	s.status = status
+	s.stdin = nil
+}
+
+func isBrokenPipe(err error) bool {
+	return errors.Is(err, syscall.EPIPE)
 }
 
 func (s *Session) handleEvent(raw map[string]any) {
@@ -285,6 +445,15 @@ func (s *Session) handleEvent(raw map[string]any) {
 			case "tool_use":
 				toolName, _ := item["name"].(string)
 				s.publishToolUse(toolName, summarizeInput(item["input"]))
+			case "tool_result":
+				toolName, _ := item["name"].(string)
+				resultText := extractClaudeToolResultText(item)
+				success := item["is_error"] != true
+				status := "completed"
+				if !success {
+					status = "failed"
+				}
+				s.publishToolResult(toolName, resultText, status, nil, &success)
 			case "thinking":
 				if thinking, ok := item["thinking"].(string); ok && thinking != "" {
 					s.publish(runtime.EventAssistantThinking, thinking)
@@ -317,6 +486,7 @@ func (s *Session) handleEvent(raw map[string]any) {
 			PermissionID: requestID,
 			ToolName:     toolName,
 			ToolInput:    summarizeInput(request["input"]),
+			PermissionText: summarizePermissionRequest(toolName, request["input"]),
 			Timestamp:    time.Now(),
 		}
 		if s.ctx == nil {
@@ -331,6 +501,50 @@ func (s *Session) handleEvent(raw map[string]any) {
 		case <-s.ctx.Done():
 		}
 	}
+}
+
+func extractClaudeToolResultText(item map[string]any) string {
+	if text, ok := item["text"].(string); ok && strings.TrimSpace(text) != "" {
+		return strings.TrimSpace(text)
+	}
+	if content, ok := item["content"].([]any); ok {
+		parts := make([]string, 0, len(content))
+		for _, raw := range content {
+			block, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if text, ok := block["text"].(string); ok && strings.TrimSpace(text) != "" {
+				parts = append(parts, strings.TrimSpace(text))
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "\n")
+		}
+	}
+	return ""
+}
+
+func summarizePermissionRequest(toolName string, input any) string {
+	toolName = strings.TrimSpace(toolName)
+	inputSummary := strings.TrimSpace(summarizeInput(input))
+	switch {
+	case toolName == "" && inputSummary == "":
+		return ""
+	case toolName == "":
+		return inputSummary
+	case inputSummary == "":
+		return toolName
+	default:
+		return toolName + ": " + inputSummary
+	}
+}
+
+func permissionDecisionText(approved bool) string {
+	if approved {
+		return "Permission approved"
+	}
+	return "Permission denied"
 }
 
 func summarizeInput(v any) string {
@@ -393,6 +607,30 @@ func (s *Session) publishToolUse(name, input string) {
 		ToolName:  name,
 		ToolInput: input,
 		Timestamp: time.Now(),
+	}
+	if s.ctx == nil {
+		select {
+		case s.events <- evt:
+		default:
+		}
+		return
+	}
+	select {
+	case s.events <- evt:
+	case <-s.ctx.Done():
+	}
+}
+
+func (s *Session) publishToolResult(name, result, status string, exitCode *int, success *bool) {
+	evt := runtime.Event{
+		SessionID:    s.sessionID,
+		Type:         runtime.EventToolResult,
+		ToolName:     name,
+		ToolResult:   result,
+		ToolStatus:   status,
+		ToolExitCode: exitCode,
+		ToolSuccess:  success,
+		Timestamp:    time.Now(),
 	}
 	if s.ctx == nil {
 		select {

@@ -32,6 +32,7 @@ type feishuProgressState struct {
 	startedAt       time.Time
 	lastTextSentAt  time.Time
 	lastTextSent    string
+	lastAssistantAt time.Time
 	acc             turnAccumulator
 	previewText     string
 	lastPreviewSent string
@@ -42,13 +43,9 @@ func (f *FeishuBot) beginProgressTurn(sessionID string, rc feishuReplyContext) u
 	defer f.progressMu.Unlock()
 	turnID := f.turnSeq[sessionID] + 1
 	f.turnSeq[sessionID] = turnID
-	mode := feishuReplyModeText
-	if f.config.EnableCard && rc.messageID != "" {
-		mode = feishuReplyModeCard
-	}
 	f.progress[sessionID] = &feishuProgressState{
 		turnID:    turnID,
-		mode:      mode,
+		mode:      feishuReplyModeText,
 		replyCtx:  rc,
 		startedAt: time.Now(),
 	}
@@ -110,6 +107,24 @@ func (f *FeishuBot) shouldSendTextProgress(sessionID string, turnID uint64, msg 
 	return true
 }
 
+func (f *FeishuBot) shouldSendAssistantText(sessionID string, turnID uint64, text string) bool {
+	f.progressMu.Lock()
+	defer f.progressMu.Unlock()
+	state := f.progress[sessionID]
+	if state == nil || state.turnID != turnID {
+		return false
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return false
+	}
+	now := time.Now()
+	if now.Sub(state.lastAssistantAt) < 200*time.Millisecond {
+		return false
+	}
+	state.lastAssistantAt = now
+	return true
+}
 func (f *FeishuBot) shouldUpdatePreviewCard(sessionID string, turnID uint64, preview string, minInterval time.Duration, minDelta int) bool {
 	f.progressMu.Lock()
 	defer f.progressMu.Unlock()

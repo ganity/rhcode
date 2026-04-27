@@ -48,12 +48,13 @@ type cardAction struct {
 
 // FeishuConfig holds Feishu bot configuration.
 type FeishuConfig struct {
-	AppID      string
-	AppSecret  string
-	EnableCard bool
-	SessMgr    *session.Manager
-	Broker     *approval.Broker
-	HookMgr    interface {
+	AppID                   string
+	AppSecret               string
+	EnableCard              bool
+	SendReferencedFilesBack bool
+	SessMgr                 *session.Manager
+	Broker                  *approval.Broker
+	HookMgr                 interface {
 		SetSessionMode(sessionID string, mode string)
 	}
 	PushCh <-chan approval.PushEvent
@@ -421,7 +422,7 @@ func (f *FeishuBot) handleMessageEvent(ctx context.Context, event *larkim.P2Mess
 		return nil
 	}
 	rc := feishuReplyContext{chatID: chatID, messageID: messageID, openID: openID}
-	if f.config.EnableCard && result.Content != "" {
+	if f.config.EnableCard && len(result.Actions) > 0 {
 		cardJSON := buildCommandCardJSON(result)
 		if _, err := f.replyCard(ctx, rc, cardJSON); err != nil {
 			log.Printf("[Feishu] command card failed, falling back to text: %v", err)
@@ -429,9 +430,11 @@ func (f *FeishuBot) handleMessageEvent(ctx context.Context, event *larkim.P2Mess
 		}
 		return nil
 	}
-	return f.replyText(ctx, rc, result.Fallback)
+	if result.Fallback != "" {
+		return f.replyText(ctx, rc, result.Fallback)
+	}
+	return f.replyText(ctx, rc, result.Content)
 }
-
 func defaultPromptForAttachments(attachments []core.Attachment) string {
 	if len(attachments) == 0 {
 		return ""
@@ -639,13 +642,44 @@ func (f *FeishuBot) buildApprovalCard(title, content, approvalID string) map[str
 			},
 		})
 	}
-
 	return card
 }
 
+func feishuContainsMarkdown(s string) bool {
+	for _, ind := range []string{"```", "**", "~~", "`", "\n- ", "\n* ", "\n1. ", "\n# ", "---", "[", "]("} {
+		if strings.Contains(s, ind) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildFeishuPostBody(content string) string {
+	post := map[string]any{
+		"zh_cn": map[string]any{
+			"content": [][]map[string]any{{{
+				"tag":  "md",
+				"text": content,
+			}}},
+		},
+	}
+	b, _ := json.Marshal(post)
+	return string(b)
+}
+
+func feishuTextMessage(content string) (string, string, error) {
+	clean := stripANSI(content)
+	if feishuContainsMarkdown(clean) {
+		return larkim.MsgTypePost, buildFeishuPostBody(clean), nil
+	}
+	b, err := json.Marshal(map[string]string{"text": clean})
+	if err != nil {
+		return "", "", err
+	}
+	return larkim.MsgTypeText, string(b), nil
+}
 func (f *FeishuBot) replyText(ctx context.Context, rc feishuReplyContext, text string) error {
-	clean := stripANSI(text)
-	content, err := json.Marshal(map[string]string{"text": clean})
+	msgType, content, err := feishuTextMessage(text)
 	if err != nil {
 		return err
 	}
@@ -654,8 +688,8 @@ func (f *FeishuBot) replyText(ctx context.Context, rc feishuReplyContext, text s
 		req := larkim.NewReplyMessageReqBuilder().
 			MessageId(rc.messageID).
 			Body(larkim.NewReplyMessageReqBodyBuilder().
-				MsgType("text").
-				Content(string(content)).
+				MsgType(msgType).
+				Content(content).
 				Build()).
 			Build()
 		resp, err := f.client.Im.Message.Reply(ctx, req)
@@ -669,12 +703,11 @@ func (f *FeishuBot) replyText(ctx context.Context, rc feishuReplyContext, text s
 		}
 	}
 
-	return f.sendTextToChat(ctx, rc.chatID, clean)
+	return f.sendTextToChat(ctx, rc.chatID, text)
 }
 
 func (f *FeishuBot) sendTextToUser(ctx context.Context, openID string, text string) error {
-	clean := stripANSI(text)
-	content, err := json.Marshal(map[string]string{"text": clean})
+	msgType, content, err := feishuTextMessage(text)
 	if err != nil {
 		return err
 	}
@@ -682,8 +715,8 @@ func (f *FeishuBot) sendTextToUser(ctx context.Context, openID string, text stri
 		ReceiveIdType("open_id").
 		Body(larkim.NewCreateMessageReqBodyBuilder().
 			ReceiveId(openID).
-			MsgType("text").
-			Content(string(content)).
+			MsgType(msgType).
+			Content(content).
 			Build()).
 		Build()
 	resp, err := f.client.Im.Message.Create(ctx, req)
@@ -697,8 +730,7 @@ func (f *FeishuBot) sendTextToUser(ctx context.Context, openID string, text stri
 }
 
 func (f *FeishuBot) sendTextToChat(ctx context.Context, chatID string, text string) error {
-	clean := stripANSI(text)
-	content, err := json.Marshal(map[string]string{"text": clean})
+	msgType, content, err := feishuTextMessage(text)
 	if err != nil {
 		return err
 	}
@@ -706,8 +738,8 @@ func (f *FeishuBot) sendTextToChat(ctx context.Context, chatID string, text stri
 		ReceiveIdType(larkim.ReceiveIdTypeChatId).
 		Body(larkim.NewCreateMessageReqBodyBuilder().
 			ReceiveId(chatID).
-			MsgType("text").
-			Content(string(content)).
+			MsgType(msgType).
+			Content(content).
 			Build()).
 		Build()
 	resp, err := f.client.Im.Message.Create(ctx, req)
@@ -992,17 +1024,11 @@ func (f *FeishuBot) observeRuntime(ctx context.Context, sessionID string, events
 			}
 			done := evt.Type == runtimepkg.EventSessionDone || evt.Type == runtimepkg.EventSessionError
 			log.Printf("[Feishu] runtime event session=%s turn=%d type=%s mode=%s done=%t", sessionID, snap.turnID, evt.Type, snap.mode, done)
-			if snap.mode == feishuReplyModeCard {
-				if evt.Type == runtimepkg.EventAssistantText && !done {
-					if f.shouldUpdatePreviewCard(sessionID, snap.turnID, snap.previewText, feishuCardPreviewMinInterval, feishuCardPreviewMinDelta) {
-						if err := f.sendOrUpdateProgressCard(context.Background(), sessionID, snap.turnID, false); err != nil {
-							log.Printf("[Feishu] preview card update failed: %v, falling back to text mode", err)
-							f.setProgressMode(sessionID, snap.turnID, feishuReplyModeText)
-						}
+			if evt.Type == runtimepkg.EventAssistantText && !done {
+				if f.shouldSendAssistantText(sessionID, snap.turnID, evt.Text) {
+					if err := f.sendOutputToSessionUsers(sessionID, evt.Text); err != nil {
+						log.Printf("[Feishu] assistant text send failed session=%s turn=%d err=%v", sessionID, snap.turnID, err)
 					}
-				} else if err := f.sendOrUpdateProgressCard(context.Background(), sessionID, snap.turnID, done); err != nil {
-					log.Printf("[Feishu] progress card update failed: %v, falling back to text mode", err)
-					f.setProgressMode(sessionID, snap.turnID, feishuReplyModeText)
 				}
 			} else if !done {
 				msg := f.renderLegacyTextProgress(evt)
@@ -1076,7 +1102,7 @@ func (f *FeishuBot) renderLegacyTextProgress(evt runtimepkg.Event) string {
 }
 
 func (f *FeishuBot) sendFinalReply(sessionID string, turnID uint64) error {
-	rc, progressMessageID, startedAt, finalText, ok, hasStructuredProgress := f.finalizeProgressTurn(sessionID, turnID)
+	rc, _, startedAt, finalText, ok, hasStructuredProgress := f.finalizeProgressTurn(sessionID, turnID)
 	if !ok {
 		log.Printf("[Feishu] sendFinalReply: no progress state found session=%s turn=%d", sessionID, turnID)
 		return nil
@@ -1086,26 +1112,19 @@ func (f *FeishuBot) sendFinalReply(sessionID string, turnID uint64) error {
 			finalText = feishuFinalizeText(recovered, false)
 		}
 	}
-	if strings.TrimSpace(strings.TrimPrefix(finalText, "【本轮已结束，可直接回复继续】\n")) == "" {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(finalText, "【本轮已结束，可直接回复继续】\n"))
+	if trimmed == "" {
 		log.Printf("[Feishu] sendFinalReply: final text is empty session=%s turn=%d", sessionID, turnID)
+		return nil
 	}
-	if f.config.EnableCard && !hasStructuredProgress && progressMessageID != "" {
-		if err := f.patchCard(context.Background(), progressMessageID, buildFinalMarkdownCardJSON(strings.TrimSpace(stripANSI(finalText)))); err == nil {
-			return nil
-		}
-	}
-	if f.config.EnableCard && hasStructuredProgress {
-		if err := f.sendFinalCardToReplyContext(rc, finalText); err == nil {
-			_ = f.sendReferencedAttachments(rc, finalText)
-			return nil
-		}
+	if !hasStructuredProgress {
+		return f.sendReferencedAttachments(rc, finalText)
 	}
 	if err := f.sendFinalOutputToReplyContext(rc, finalText); err != nil {
 		return err
 	}
 	return f.sendReferencedAttachments(rc, finalText)
 }
-
 func (f *FeishuBot) recoverFinalAssistantText(sessionID string, startedAt time.Time) string {
 	if f.config.SessMgr == nil {
 		return ""
