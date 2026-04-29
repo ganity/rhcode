@@ -29,7 +29,7 @@ func New(workDir, model, sessionID string, yoloMode bool, cfg Config, resumeID .
 		backendName = "app_server"
 	}
 	if backendName == "" {
-		backendName = "exec_json"
+		backendName = "app_server"
 	}
 	var b backend
 	switch backendName {

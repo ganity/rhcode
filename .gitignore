@@ -37,4 +37,6 @@ web/dist/
 Thumbs.db
 
 # Spec artifacts
-.comate/
+.codex
+rhcode.log
+.rhcode.pid

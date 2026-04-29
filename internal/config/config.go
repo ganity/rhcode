@@ -112,7 +112,7 @@ func DefaultConfig() *Config {
 			DBPath: "rhcode.db",
 		},
 		Codex: CodexConfig{
-			Backend: "exec_json",
+			Backend: "app_server",
 		},
 	}
 }

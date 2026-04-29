@@ -17,6 +17,9 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Approval.TimeoutSecs != 300 {
 		t.Errorf("Expected approval timeout 300, got %d", cfg.Approval.TimeoutSecs)
 	}
+	if cfg.Codex.Backend != "app_server" {
+		t.Errorf("Expected codex backend app_server, got %q", cfg.Codex.Backend)
+	}
 }
 
 func TestLoadNonExistent(t *testing.T) {

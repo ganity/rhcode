@@ -11,7 +11,7 @@ import (
 )
 
 func TestBuildExecArgsFresh(t *testing.T) {
-	s := New("/tmp/project", "gpt-5", "sess-1", false, Config{})
+	s := New("/tmp/project", "gpt-5", "sess-1", false, Config{Backend: "exec_json"})
 	args := s.buildExecArgs(nil)
 	wantSeq := []string{"exec", "--skip-git-repo-check", "--full-auto", "--model", "gpt-5", "--json", "--cd", "/tmp/project", "-"}
 	for i, want := range wantSeq {
@@ -22,7 +22,7 @@ func TestBuildExecArgsFresh(t *testing.T) {
 }
 
 func TestBuildExecArgsResume(t *testing.T) {
-	s := New("/tmp/project", "", "sess-1", true, Config{})
+	s := New("/tmp/project", "", "sess-1", true, Config{Backend: "exec_json"})
 	s.exec().threadID = "thread-123"
 	args := s.buildExecArgs(nil)
 	wantSeq := []string{"exec", "resume", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "thread-123", "--json", "-"}
@@ -34,14 +34,14 @@ func TestBuildExecArgsResume(t *testing.T) {
 }
 
 func TestNewResumeIDSetsThreadID(t *testing.T) {
-	s := New("/tmp/project", "", "sess-1", false, Config{}, "thread-456")
+	s := New("/tmp/project", "", "sess-1", false, Config{Backend: "exec_json"}, "thread-456")
 	if got := s.AgentSessionID(); got != "thread-456" {
 		t.Fatalf("AgentSessionID = %q, want thread-456", got)
 	}
 }
 
 func TestBuildExecArgsWithImages(t *testing.T) {
-	s := New("/tmp/project", "", "sess-1", false, Config{})
+	s := New("/tmp/project", "", "sess-1", false, Config{Backend: "exec_json"})
 	args := s.buildExecArgs([]string{"/tmp/a.png", "/tmp/b.png"})
 	want := []string{"--image", "/tmp/a.png", "--image", "/tmp/b.png"}
 	found := 0
@@ -57,7 +57,7 @@ func TestBuildExecArgsWithImages(t *testing.T) {
 }
 
 func TestHandleThreadStarted(t *testing.T) {
-	s := New("/tmp/project", "", "sess-1", false, Config{})
+	s := New("/tmp/project", "", "sess-1", false, Config{Backend: "exec_json"})
 	s.handleEvent(map[string]any{"type": "thread.started", "thread_id": "thread-abc"})
 	if got := s.AgentSessionID(); got != "thread-abc" {
 		t.Fatalf("AgentSessionID = %q, want thread-abc", got)
@@ -65,7 +65,7 @@ func TestHandleThreadStarted(t *testing.T) {
 }
 
 func TestHandleAssistantMessage(t *testing.T) {
-	s := New("/tmp/project", "", "sess-1", false, Config{})
+	s := New("/tmp/project", "", "sess-1", false, Config{Backend: "exec_json"})
 	raw := map[string]any{
 		"type": "item.completed",
 		"item": map[string]any{
@@ -81,7 +81,7 @@ func TestHandleAssistantMessage(t *testing.T) {
 }
 
 func TestStatusTransitions(t *testing.T) {
-	s := New("/tmp/project", "", "sess-1", false, Config{})
+	s := New("/tmp/project", "", "sess-1", false, Config{Backend: "exec_json"})
 	s.setStatus(core.StatusWorking)
 	if got := s.CurrentStatus(); got != core.StatusWorking {
 		t.Fatalf("status = %s, want working", got)
@@ -89,7 +89,7 @@ func TestStatusTransitions(t *testing.T) {
 }
 
 func TestHandleFileChangeEvents(t *testing.T) {
-	s := New("/tmp/project", "", "sess-1", false, Config{})
+	s := New("/tmp/project", "", "sess-1", false, Config{Backend: "exec_json"})
 	s.handleEvent(map[string]any{
 		"type": "item.started",
 		"item": map[string]any{
@@ -129,6 +129,13 @@ func TestNewUsesAppServerBackendWhenConfigured(t *testing.T) {
 	if _, ok := s.backend.(*appServerBackend); !ok {
 		t.Fatalf("backend = %T, want *appServerBackend", s.backend)
 	}
+	if got := s.BackendName(); got != "app_server" {
+		t.Fatalf("BackendName = %q, want app_server", got)
+	}
+}
+
+func TestNewUsesAppServerBackendByDefault(t *testing.T) {
+	s := New("/tmp/project", "", "sess-1", false, Config{})
 	if got := s.BackendName(); got != "app_server" {
 		t.Fatalf("BackendName = %q, want app_server", got)
 	}

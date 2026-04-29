@@ -1,10 +1,11 @@
 # rhcode - Remote Hosted Coding
 
-远程托管编码服务，支持 **Claude Code** 和 **Codex** 双引擎，提供多会话管理、Hook 审批、定时任务、IM 集成和 Web 终端。
+`rhcode` 是一个面向 AI 编码代理的本地优先控制面，用来解决“Claude Code / Codex 只能绑在本机终端里使用，难以远程接入、统一审批、持续托管和多人协作管理”的问题。它把本地 Agent 运行时包装成可通过 Web、飞书、Telegram 访问的服务，让你可以在不直接登录机器终端的情况下，安全地创建会话、查看输出、处理审批、恢复上下文并持续运行编码任务。
 
 ## 目录
 
 - [功能概览](#功能概览)
+- [当前项目解决什么问题](#当前项目解决什么问题)
 - [快速开始](#快速开始)
 - [CLI 命令](#cli-命令)
 - [配置参考](#配置参考)
@@ -23,6 +24,24 @@
 - [安全注意事项](#安全注意事项)
 
 ---
+
+## 当前项目解决什么问题
+
+当团队开始把 **Claude Code**、**Codex** 这类 Agent 真正用于日常开发时，很快会遇到几个现实问题：Agent 往往依赖本机终端运行，任务一旦离开当前 shell 就难以持续；危险命令缺少统一审批机制；同一台机器上的多个任务容易互相干扰；想从浏览器或 IM 中远程查看、接管、恢复会话也不方便。
+
+`rhcode` 的核心目标，就是把这些零散、脆弱、强依赖人工盯守的使用方式，收敛成一个统一的运行与控制入口。它负责托管本地 Agent 会话，提供远程访问界面、审批流、事件推送、审计日志和定时触发能力，让 Agent 可以像“可管理的长生命周期开发任务”一样被运行，而不是像“一次性的本地命令”那样难以追踪和协作。
+
+换句话说，这个项目重点解决的是以下几类问题：
+
+| 问题 | rhcode 的处理方式 |
+|------|------------------|
+| Agent 只能绑在本地终端里跑，断开连接后难管理 | 用服务化会话托管替代一次性终端会话，支持暂停、恢复、远程接入 |
+| 危险操作缺少统一风控 | 通过 Hook 审批和分级审批模式拦截高风险命令 |
+| 多个 Agent 任务并行时难隔离、难观察 | 以多会话模型管理独立 PTY / Runtime，并提供状态、日志和事件流 |
+| 远程协作入口分散 | 统一暴露 Web UI、API、WebSocket、飞书、Telegram 等控制接口 |
+| Agent 执行过程不可追踪、不可审计 | 提供事件存储、审计日志、定时任务和任务编排基础能力 |
+
+因此，`rhcode` 不是一个单纯的“网页终端”，也不只是一个“AI 命令启动器”。它更接近一个运行在本地机器上的 Agent Control Plane，重点解决的是 **AI 编码代理的托管、控制、审批和远程协作问题**。
 
 ## 功能概览
 
@@ -147,7 +166,7 @@ dangerously_skip_permissions = true   # 启动时添加 --dangerously-skip-permi
 [codex]
 default_model = ""             # Codex 默认模型（空 = 使用 Codex 自身默认值）
 full_auto = false              # false = --yolo（无限制），true = --full-auto（沙箱）
-backend = "exec_json"          # Codex backend：exec_json / app_server
+backend = "app_server"         # Codex backend：默认 app_server，可选 exec_json
 app_server_url = "stdio://"    # app_server transport，默认 stdio://
 codex_home = ""                # 可选，覆盖 CODEX_HOME
 app_server_workspaces = []     # 可选，命中的工作目录强制走 app_server
